@@ -288,12 +288,69 @@ function asKeywordList(value) {
   const raw = Array.isArray(value)
     ? value.map((v) => String(v))
     : String(value ?? "").split(/[\n,，、;；|]+/);
+  const seen = new Set();
   const out = [];
   for (const w of raw) {
     const n = normalizeKeyword(w);
-    if (n !== "" && !out.includes(n)) out.push(n);
+    if (n !== "" && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
   }
   return out;
+}
+
+function compileEntries(value) {
+  return asKeywordList(value).map((raw) => ({ raw, lower: raw.toLowerCase() }));
+}
+
+function compileRegexes(value) {
+  const out = [];
+  for (const raw of asKeywordList(value)) {
+    try {
+      out.push({ raw, re: new RegExp(raw, "i") });
+    } catch {
+      /* 非法正则忽略 */
+    }
+  }
+  return out;
+}
+
+/**
+ * 预编译规则与黑白名单（按配置变更执行一次），避免每张卡片重复做去重、大小写转换与正则编译。
+ * 返回带 `__compiled` 的上下文副本，传给 `evaluate()` 使用；不传时 `evaluate()` 仍走原路径兼容。
+ */
+export function prepareContext(ctx) {
+  const wl = ctx?.whitelist || {};
+  const bl = ctx?.blockedUps || {};
+  const compiledRules = new Map();
+  for (const r of ctx?.rules || []) {
+    if (!r || r.enabled === false || !METRICS[r.metric]) continue;
+    const kind = metricKind(r.metric);
+    if (kind === "number") {
+      compiledRules.set(r, { kind, a: Number(r.value), b: Number(r.value2) });
+    } else if (r.op === "regex") {
+      compiledRules.set(r, { kind, regexes: compileRegexes(r.value) });
+    } else {
+      compiledRules.set(r, { kind, entries: compileEntries(r.value) });
+    }
+  }
+  return {
+    ...ctx,
+    __compiled: {
+      wl: {
+        upMids: new Set(asKeywordList(wl.upMids)),
+        upNames: compileEntries(wl.upNames),
+        titleKeywords: compileEntries(wl.titleKeywords),
+        tagKeywords: compileEntries(wl.tagKeywords),
+      },
+      bl: {
+        mids: new Set(asKeywordList(bl.mids)),
+        names: new Set(asKeywordList(bl.names)),
+      },
+      rules: compiledRules,
+    },
+  };
 }
 
 /** 单条规则是否命中。返回 true/false，或 null 表示「无法判定」 */
@@ -302,11 +359,13 @@ export function ruleMatches(rule, item, ctx, rates) {
   const op = OPERATORS[rule.op];
   if (!op || op.kinds.indexOf(kind) === -1) return null;
 
+  const comp = ctx?.__compiled?.rules?.get(rule);
+
   if (kind === "number") {
     const v = numericValue(rule.metric, item, ctx, rates);
     if (v == null || !Number.isFinite(v)) return null;
-    const a = Number(rule.value);
-    const b = Number(rule.value2);
+    const a = comp ? comp.a : Number(rule.value);
+    const b = comp ? comp.b : Number(rule.value2);
     switch (rule.op) {
       case "lt":
         return v < a;
@@ -329,10 +388,13 @@ export function ruleMatches(rule, item, ctx, rates) {
   }
 
   const text = textValue(rule.metric, item, ctx);
-  const words = asKeywordList(rule.value);
-  if (!words.length) return null;
-
   if (rule.op === "regex") {
+    if (comp?.regexes) {
+      if (!comp.regexes.length) return null;
+      return comp.regexes.some((x) => x.re.test(text));
+    }
+    const words = asKeywordList(rule.value);
+    if (!words.length) return null;
     for (const w of words) {
       try {
         if (new RegExp(w, "i").test(text)) return true;
@@ -344,11 +406,43 @@ export function ruleMatches(rule, item, ctx, rates) {
   }
 
   const hay = text.toLowerCase();
-  return words.some((w) => hay.includes(String(w).toLowerCase()));
+  if (comp?.entries) {
+    if (!comp.entries.length) return null;
+    return comp.entries.some((e) => hay.includes(e.lower));
+  }
+  const words = asKeywordList(rule.value);
+  if (!words.length) return null;
+  return words.some((w) => hay.includes(w.toLowerCase()));
 }
 
 /** 白名单命中判断 */
 export function whitelistHit(item, ctx) {
+  const compWl = ctx?.__compiled?.wl;
+  if (compWl) {
+    if (compWl.upMids.size && item.ownerMid !== "" && compWl.upMids.has(String(item.ownerMid))) {
+      return `白名单 UP（mid ${item.ownerMid}）`;
+    }
+    if (compWl.upNames.length) {
+      const hay = (item.ownerName || "").toLowerCase();
+      const hit = compWl.upNames.find((e) => hay.includes(e.lower));
+      if (hit) return `白名单 UP（${hit.raw}）`;
+    }
+    if (compWl.titleKeywords.length) {
+      const hay = (item.title || "").toLowerCase();
+      const hit = compWl.titleKeywords.find((e) => hay.includes(e.lower));
+      if (hit) return `白名单标题词（${hit.raw}）`;
+    }
+    if (compWl.tagKeywords.length) {
+      const tags = ctx.remote?.tags?.value ?? item.tags;
+      if (Array.isArray(tags)) {
+        const hay = tags.join(" ").toLowerCase();
+        const hit = compWl.tagKeywords.find((e) => hay.includes(e.lower));
+        if (hit) return `白名单标签词（${hit.raw}）`;
+      }
+    }
+    return null;
+  }
+
   const wl = ctx.whitelist || {};
   const mids = asKeywordList(wl.upMids);
   if (mids.length && item.ownerMid !== "" && mids.includes(String(item.ownerMid))) {
@@ -357,13 +451,13 @@ export function whitelistHit(item, ctx) {
   const upNames = asKeywordList(wl.upNames);
   if (upNames.length) {
     const hay = (item.ownerName || "").toLowerCase();
-    const hit = upNames.find((w) => hay.includes(String(w).toLowerCase()));
+    const hit = upNames.find((w) => hay.includes(w.toLowerCase()));
     if (hit) return `白名单 UP（${hit}）`;
   }
   const titles = asKeywordList(wl.titleKeywords);
   if (titles.length) {
     const hay = (item.title || "").toLowerCase();
-    const hit = titles.find((w) => hay.includes(String(w).toLowerCase()));
+    const hit = titles.find((w) => hay.includes(w.toLowerCase()));
     if (hit) return `白名单标题词（${hit}）`;
   }
   const tagWords = asKeywordList(wl.tagKeywords);
@@ -371,7 +465,7 @@ export function whitelistHit(item, ctx) {
     const tags = ctx.remote?.tags?.value ?? item.tags;
     if (Array.isArray(tags)) {
       const hay = tags.join(" ").toLowerCase();
-      const hit = tagWords.find((w) => hay.includes(String(w).toLowerCase()));
+      const hit = tagWords.find((w) => hay.includes(w.toLowerCase()));
       if (hit) return `白名单标签词（${hit}）`;
     }
   }
@@ -380,6 +474,17 @@ export function whitelistHit(item, ctx) {
 
 /** 黑名单 UP 命中判断（一键「屏蔽此UP」存到这里） */
 export function blacklistHit(item, ctx) {
+  const compBl = ctx?.__compiled?.bl;
+  if (compBl) {
+    if (compBl.mids.size && item.ownerMid !== "" && compBl.mids.has(String(item.ownerMid))) {
+      return `已屏蔽的 UP（mid ${item.ownerMid}）`;
+    }
+    if (compBl.names.size && item.ownerName && compBl.names.has(item.ownerName)) {
+      return `已屏蔽的 UP（${item.ownerName}）`;
+    }
+    return null;
+  }
+
   const bl = ctx.blockedUps || {};
   const mids = asKeywordList(bl.mids);
   if (mids.length && item.ownerMid !== "" && mids.includes(String(item.ownerMid))) {
@@ -506,15 +611,25 @@ export function describeRule(rule, item, ctx, rates) {
   const unit = meta?.unit || "";
 
   if (metricKind(rule.metric) === "keyword") {
-    const words = asKeywordList(rule.value);
     const text = textValue(rule.metric, item, ctx);
-    const hit = words.find((w) => {
-      try {
-        return rule.op === "regex" ? new RegExp(w, "i").test(text) : text.toLowerCase().includes(String(w).toLowerCase());
-      } catch {
-        return false;
-      }
-    });
+    const comp = ctx?.__compiled?.rules?.get(rule);
+    let hit = null;
+    if (comp?.regexes) {
+      hit = comp.regexes.find((x) => x.re.test(text))?.raw ?? null;
+    } else if (comp?.entries) {
+      const hay = text.toLowerCase();
+      hit = comp.entries.find((e) => hay.includes(e.lower))?.raw ?? null;
+    } else {
+      const words = asKeywordList(rule.value);
+      const hay = text.toLowerCase();
+      hit = words.find((w) => {
+        try {
+          return rule.op === "regex" ? new RegExp(w, "i").test(text) : hay.includes(w.toLowerCase());
+        } catch {
+          return false;
+        }
+      });
+    }
     // 命中的词可能是空格，直接显示会看不见，用 displayKeyword 标出来
     return `${label}命中「${hit == null ? "?" : displayKeyword(hit)}」`;
   }

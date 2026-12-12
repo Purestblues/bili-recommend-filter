@@ -12,9 +12,9 @@ import {
   writeStats,
   readLog,
   writeLog,
-  CACHE_KEY,
   DEFAULT_SETTINGS,
 } from "../lib/defaults.js";
+import { cacheGet, cacheSet } from "./cache.js";
 import { fetchWbiKeys, signParams } from "../lib/wbi.js";
 import { SPACE_HINT, normalizeKeyword } from "../lib/rules.js";
 import { reconcilePayload, payloadView, emptyPayload } from "../lib/sync.js";
@@ -35,12 +35,6 @@ const ENDPOINTS = {
   tags: (bvid) => `https://api.bilibili.com/x/tag/archive/tags?bvid=${bvid}`,
   upArc: () => "https://api.bilibili.com/x/space/wbi/arc/search",
   nav: () => "https://api.bilibili.com/x/web-interface/nav",
-};
-
-const TTL = {
-  tags: 7 * 24 * 3600 * 1000,
-  up: 3600 * 1000,
-  related: 10 * 60 * 1000,
 };
 
 // 已验证可用的设备指纹兜底值（content.js 会用真实 WebGL 信息覆盖）
@@ -66,14 +60,18 @@ class Limiter {
     this.timer = null;
   }
 
-  run(task) {
+  run(task, { isExpired } = {}) {
     return new Promise((resolve, reject) => {
-      this.queue.push({ task, resolve, reject });
+      this.queue.push({ task, resolve, reject, isExpired: isExpired || null });
       this._pump();
     });
   }
 
   _pump() {
+    while (this.queue.length && this.queue[0].isExpired && this.queue[0].isExpired()) {
+      const dropped = this.queue.shift();
+      dropped.resolve({ __expired: true });
+    }
     if (this.active >= this.concurrency || !this.queue.length) return;
     const now = Date.now();
     // 加一点随机抖动，固定节奏的请求特征太像脚本
@@ -88,6 +86,11 @@ class Limiter {
       return;
     }
     const job = this.queue.shift();
+    if (job.isExpired && job.isExpired()) {
+      job.resolve({ __expired: true });
+      this._pump();
+      return;
+    }
     this.active++;
     this.lastStart = Date.now();
     Promise.resolve()
@@ -104,6 +107,62 @@ class Limiter {
 const tagLimiter = new Limiter({ concurrency: 2, minGap: 150 });
 const upLimiter = new Limiter({ concurrency: 1, minGap: 500 });
 const relatedLimiter = new Limiter({ concurrency: 1, minGap: 200 });
+
+// 页面会话追踪：用于丢弃前端已超时或已切页的排队远程请求，避免换页后后台继续空跑
+const latestPageByTab = new Map();
+const deadPages = new Set();
+const inflightRemote = new Map();
+
+function markPageActive(tabId, pageToken) {
+  if (!pageToken || tabId == null) return;
+  const prev = latestPageByTab.get(tabId);
+  if (prev && prev !== pageToken) markPageDead(prev);
+  latestPageByTab.set(tabId, pageToken);
+}
+
+function markPageDead(pageToken) {
+  if (!pageToken) return;
+  if (deadPages.size >= 200) deadPages.clear();
+  deadPages.add(pageToken);
+}
+
+try {
+  chrome.tabs?.onRemoved?.addListener((tabId) => {
+    const token = latestPageByTab.get(tabId);
+    if (token) markPageDead(token);
+    latestPageByTab.delete(tabId);
+  });
+} catch {
+  /* 非完整 tabs 环境忽略 */
+}
+
+function makeDeadlineCheck(tabId, pageToken, timeoutMs) {
+  const ttl = Math.min(Math.max(Number(timeoutMs) || 7500, 1000), 15000);
+  const deadline = Date.now() + ttl;
+  return () => {
+    if (Date.now() > deadline) return true;
+    if (pageToken && deadPages.has(pageToken)) return true;
+    if (tabId != null && pageToken && latestPageByTab.get(tabId) !== pageToken) return true;
+    return false;
+  };
+}
+
+function dedupRemote(key, isDead, runner) {
+  let entry = inflightRemote.get(key);
+  if (!entry) {
+    const waiters = new Set();
+    if (isDead) waiters.add(isDead);
+    const allExpired = () => waiters.size > 0 && [...waiters].every((fn) => fn());
+    const promise = Promise.resolve()
+      .then(() => runner(allExpired))
+      .finally(() => inflightRemote.delete(key));
+    entry = { promise, waiters };
+    inflightRemote.set(key, entry);
+  } else if (isDead) {
+    entry.waiters.add(isDead);
+  }
+  return entry.promise;
+}
 
 // ------------------------------------------------------------- 风控退避
 
@@ -128,57 +187,6 @@ function noteSuccess() {
 
 function cooling() {
   return Date.now() < risk.cooldownUntil;
-}
-
-// ----------------------------------------------------------------- 缓存
-
-let cache = null;
-let cacheDirty = false;
-let flushTimer = null;
-
-async function loadCache() {
-  if (cache) return cache;
-  const got = await chrome.storage.local.get(CACHE_KEY);
-  cache = got?.[CACHE_KEY] || { tags: {}, up: {}, related: {} };
-  for (const k of ["tags", "up", "related"]) if (!cache[k]) cache[k] = {};
-  return cache;
-}
-
-function scheduleFlush() {
-  cacheDirty = true;
-  if (flushTimer) return;
-  flushTimer = setTimeout(async () => {
-    flushTimer = null;
-    if (!cacheDirty || !cache) return;
-    cacheDirty = false;
-    // 每类只保留最近 800 条，避免无限膨胀
-    for (const k of ["tags", "up", "related"]) {
-      const entries = Object.entries(cache[k]);
-      if (entries.length > 800) {
-        entries.sort((a, b) => (b[1].t || 0) - (a[1].t || 0));
-        cache[k] = Object.fromEntries(entries.slice(0, 800));
-      }
-    }
-    try {
-      await chrome.storage.local.set({ [CACHE_KEY]: cache });
-    } catch (e) {
-      console.warn("[BRF] 缓存写入失败", e);
-    }
-  }, 800);
-}
-
-async function cacheGet(kind, key, ttl) {
-  const c = await loadCache();
-  const hit = c[kind]?.[key];
-  if (!hit) return null;
-  if (Date.now() - (hit.t || 0) > ttl) return null;
-  return hit.v;
-}
-
-async function cacheSet(kind, key, value) {
-  const c = await loadCache();
-  c[kind][key] = { v: value, t: Date.now() };
-  scheduleFlush();
 }
 
 // ------------------------------------------------------------ 底层请求
@@ -208,93 +216,103 @@ async function jsonFetcher(url) {
 
 // ------------------------------------------------------------------ 标签
 
-async function getTags(bvid) {
-  const cached = await cacheGet("tags", bvid, TTL.tags);
+async function getTags(bvid, isDead) {
+  const cached = await cacheGet("tags", bvid);
   if (cached) return { status: "ok", value: cached, cached: true };
   if (cooling()) return { status: "fail", reason: `风控冷却中：${risk.lastReason}` };
 
-  try {
-    const json = await tagLimiter.run(() => fetchJson(ENDPOINTS.tags(bvid)));
-    if (json.code !== 0) {
-      if (RISK_CODES.has(json.code)) noteRisk(json.code, json.message);
-      return { status: "fail", reason: `code=${json.code} ${json.message || ""}` };
+  return dedupRemote(`tag:${bvid}`, isDead, async (isExpired) => {
+    try {
+      const json = await tagLimiter.run(() => fetchJson(ENDPOINTS.tags(bvid)), { isExpired });
+      if (json?.__expired) return { status: "fail", reason: "请求已超时或离开页面" };
+      if (json.code !== 0) {
+        if (RISK_CODES.has(json.code)) noteRisk(json.code, json.message);
+        return { status: "fail", reason: `code=${json.code} ${json.message || ""}` };
+      }
+      noteSuccess();
+      const names = (json.data || []).map((t) => t.tag_name).filter(Boolean);
+      await cacheSet("tags", bvid, names);
+      return { status: "ok", value: names };
+    } catch (e) {
+      return { status: "fail", reason: String(e.message || e) };
     }
-    noteSuccess();
-    const names = (json.data || []).map((t) => t.tag_name).filter(Boolean);
-    await cacheSet("tags", bvid, names);
-    return { status: "ok", value: names };
-  } catch (e) {
-    return { status: "fail", reason: String(e.message || e) };
-  }
+  });
 }
 
 // ------------------------------------------------------- UP 主投稿频率
 
-async function getUpStats(mid) {
+async function getUpStats(mid, isDead) {
   if (!mid) return { status: "fail", reason: "缺少 mid" };
   const key = String(mid);
-  const cached = await cacheGet("up", key, TTL.up);
+  const cached = await cacheGet("up", key);
   if (cached) return { status: "ok", value: cached, cached: true };
   if (cooling()) return { status: "fail", reason: `风控冷却中：${risk.lastReason}` };
 
-  // 指纹可能被风控（无头浏览器的 SwiftShader 就很可疑），失败后用已验证的静态值再试一次
-  const attempts = [fingerprint];
-  if (JSON.stringify(fingerprint) !== JSON.stringify(FALLBACK_FP)) attempts.push(FALLBACK_FP);
+  return dedupRemote(`up:${key}`, isDead, async (isExpired) => {
+    // 指纹可能被风控（无头浏览器的 SwiftShader 就很可疑），失败后用已验证的静态值再试一次
+    const attempts = [fingerprint];
+    if (JSON.stringify(fingerprint) !== JSON.stringify(FALLBACK_FP)) attempts.push(FALLBACK_FP);
 
-  let lastErr = null;
-  for (let i = 0; i < attempts.length; i++) {
-    try {
-      const value = await upLimiter.run(async () => {
-        const keys = await fetchWbiKeys(jsonFetcher);
-        const params = {
-          mid: key,
-          ps: 50,
-          pn: 1,
-          order: "pubdate",
-          platform: "web",
-          web_location: 1550101,
-          ...attempts[i],
-        };
-        const { query } = signParams(params, keys.mixinKey);
-        const json = await fetchJson(`${ENDPOINTS.upArc()}?${query}`, "https://space.bilibili.com/");
-        if (json.code !== 0) {
-          const err = new Error(`code=${json.code} ${json.message || ""}`);
-          err.biliCode = json.code;
-          throw err;
+    let lastErr = null;
+    for (let i = 0; i < attempts.length; i++) {
+      if (isExpired()) return { status: "fail", reason: "请求已超时或离开页面" };
+      try {
+        const value = await upLimiter.run(
+          async () => {
+            const keys = await fetchWbiKeys(jsonFetcher);
+            const params = {
+              mid: key,
+              ps: 50,
+              pn: 1,
+              order: "pubdate",
+              platform: "web",
+              web_location: 1550101,
+              ...attempts[i],
+            };
+            const { query } = signParams(params, keys.mixinKey);
+            const json = await fetchJson(`${ENDPOINTS.upArc()}?${query}`, "https://space.bilibili.com/");
+            if (json.code !== 0) {
+              const err = new Error(`code=${json.code} ${json.message || ""}`);
+              err.biliCode = json.code;
+              throw err;
+            }
+            const vlist = json.data?.list?.vlist || [];
+            const now = Date.now() / 1000;
+            const within = (sec) => vlist.filter((v) => v.created && now - v.created <= sec).length;
+            return {
+              post24h: within(86400),
+              post7d: within(7 * 86400),
+              sample: vlist.length,
+              total: json.data?.page?.count ?? vlist.length,
+              fetchedAt: Date.now(),
+            };
+          },
+          { isExpired },
+        );
+        if (value?.__expired) return { status: "fail", reason: "请求已超时或离开页面" };
+        noteSuccess();
+        await cacheSet("up", key, value);
+        return { status: "ok", value };
+      } catch (e) {
+        lastErr = e;
+        const code = e.biliCode;
+        if (RISK_CODES.has(code) && i < attempts.length - 1) {
+          // 换指纹重试，这次不计入退避
+          console.warn("[BRF] UP 频率请求被风控，换指纹重试", code);
+          continue;
         }
-        const vlist = json.data?.list?.vlist || [];
-        const now = Date.now() / 1000;
-        const within = (sec) => vlist.filter((v) => v.created && now - v.created <= sec).length;
-        return {
-          post24h: within(86400),
-          post7d: within(7 * 86400),
-          sample: vlist.length,
-          total: json.data?.page?.count ?? vlist.length,
-          fetchedAt: Date.now(),
-        };
-      });
-      noteSuccess();
-      await cacheSet("up", key, value);
-      return { status: "ok", value };
-    } catch (e) {
-      lastErr = e;
-      const code = e.biliCode;
-      if (RISK_CODES.has(code) && i < attempts.length - 1) {
-        // 换指纹重试，这次不计入退避
-        console.warn("[BRF] UP 频率请求被风控，换指纹重试", code);
-        continue;
+        if (RISK_CODES.has(code)) noteRisk(code, e.message);
+        break;
       }
-      if (RISK_CODES.has(code)) noteRisk(code, e.message);
-      break;
     }
-  }
-  return { status: "fail", reason: String(lastErr?.message || lastErr) };
+    return { status: "fail", reason: String(lastErr?.message || lastErr) };
+  });
 }
 
 // ------------------------------------------------------------ related 兜底
 
 async function getRelated(bvid) {
-  const cached = await cacheGet("related", bvid, TTL.related);
+  const cached = await cacheGet("related", bvid);
   if (cached) return { items: cached, cached: true };
   try {
     const json = await relatedLimiter.run(() => fetchJson(ENDPOINTS.related(bvid)));
@@ -314,26 +332,61 @@ function todayKey() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-async function logHit(entry) {
-  const settings = await readSettings();
-  const log = await readLog();
-  log.unshift(entry);
-  const trimmed = log.slice(0, Math.max(20, settings.logLimit));
-  await writeLog(trimmed);
+let pendingLogBatch = [];
+let logFlushTimer = null;
+let logWriteChain = Promise.resolve();
 
-  const stats = await readStats();
-  stats.totalFiltered = (stats.totalFiltered || 0) + 1;
-  const day = todayKey();
-  stats.byDay = stats.byDay || {};
-  stats.byDay[day] = (stats.byDay[day] || 0) + 1;
-  stats.byRule = stats.byRule || {};
-  for (const id of entry.ruleIds?.length ? entry.ruleIds : ["__other"]) {
-    stats.byRule[id] = (stats.byRule[id] || 0) + 1;
+async function flushLogBatch() {
+  const batch = pendingLogBatch;
+  pendingLogBatch = [];
+  if (!batch.length) return;
+  try {
+    const settings = await readSettings();
+    const log = await readLog();
+    for (const item of batch) log.unshift(item.entry);
+    const trimmed = log.slice(0, Math.max(20, settings.logLimit));
+    await writeLog(trimmed);
+
+    const stats = await readStats();
+    const day = todayKey();
+    stats.byDay = stats.byDay || {};
+    stats.byRule = stats.byRule || {};
+    for (const item of batch) {
+      stats.totalFiltered = (stats.totalFiltered || 0) + 1;
+      stats.byDay[day] = (stats.byDay[day] || 0) + 1;
+      for (const id of item.entry.ruleIds?.length ? item.entry.ruleIds : ["__other"]) {
+        stats.byRule[id] = (stats.byRule[id] || 0) + 1;
+      }
+    }
+    // 只留最近 30 天
+    const days = Object.keys(stats.byDay).sort();
+    while (days.length > 30) delete stats.byDay[days.shift()];
+    await writeStats(stats);
+    for (const item of batch) item.resolve();
+  } catch (e) {
+    for (const item of batch) item.reject(e);
   }
-  // 只留最近 30 天
-  const days = Object.keys(stats.byDay).sort();
-  while (days.length > 30) delete stats.byDay[days.shift()];
-  await writeStats(stats);
+}
+
+function flushLogsNow() {
+  if (logFlushTimer) {
+    clearTimeout(logFlushTimer);
+    logFlushTimer = null;
+    logWriteChain = logWriteChain.then(flushLogBatch, flushLogBatch);
+  }
+  return logWriteChain;
+}
+
+function logHit(entry) {
+  return new Promise((resolve, reject) => {
+    pendingLogBatch.push({ entry, resolve, reject });
+    if (!logFlushTimer) {
+      logFlushTimer = setTimeout(() => {
+        logFlushTimer = null;
+        logWriteChain = logWriteChain.then(flushLogBatch, flushLogBatch);
+      }, 60);
+    }
+  });
 }
 
 // -------------------------------------------------------------- 一键操作
@@ -449,11 +502,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (msg.value && msg.value.dm_img_str) fingerprint = { ...FALLBACK_FP, ...msg.value };
           sendResponse({ ok: true });
           return;
-        case "REMOTE_TAGS":
-          sendResponse(await getTags(msg.bvid));
+        case "REMOTE_TAGS": {
+          const tabId = sender?.tab?.id ?? null;
+          markPageActive(tabId, msg.pageToken);
+          sendResponse(await getTags(msg.bvid, makeDeadlineCheck(tabId, msg.pageToken, msg.timeoutMs)));
           return;
-        case "REMOTE_UP":
-          sendResponse(await getUpStats(msg.mid));
+        }
+        case "REMOTE_UP": {
+          const tabId = sender?.tab?.id ?? null;
+          markPageActive(tabId, msg.pageToken);
+          sendResponse(await getUpStats(msg.mid, makeDeadlineCheck(tabId, msg.pageToken, msg.timeoutMs)));
+          return;
+        }
+        case "PAGE_LEAVE":
+          if (msg.pageToken) markPageDead(msg.pageToken);
+          sendResponse({ ok: true });
           return;
         case "GET_RELATED":
           sendResponse(await getRelated(msg.bvid));
@@ -463,9 +526,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: true });
           return;
         case "STATS_GET":
+          await flushLogsNow();
           sendResponse({ stats: await readStats(), log: await readLog(), risk: { ...risk } });
           return;
         case "STATS_RESET":
+          await flushLogsNow();
           await writeStats({ totalFiltered: 0, byRule: {}, byDay: {} });
           await writeLog([]);
           sendResponse({ ok: true });

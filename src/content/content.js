@@ -62,6 +62,34 @@
     deferredRemote: 0, // 主站因为不在视口内而推迟远程判定的卡片数
   };
 
+  const newPageToken = () => `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  let pageToken = newPageToken();
+
+  /** 当前页面是否真的应该执行过滤：首页开关关闭时首页完全不接管 */
+  function isActiveOnPage() {
+    const s = state.settings;
+    if (!s || !s.enabled || state.paused) return false;
+    if (isHomePage() && s.home?.enabled === false) return false;
+    return true;
+  }
+
+  /** 用 TreeWalker 按节点间距拼接文本，避免 innerText 强制触发同步布局重排 */
+  function cardText(el) {
+    if (!el) return "";
+    try {
+      const tw = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      const parts = [];
+      let n;
+      while ((n = tw.nextNode())) {
+        const s = n.nodeValue ? n.nodeValue.trim() : "";
+        if (s) parts.push(s);
+      }
+      return parts.join(" ");
+    } catch {
+      return String(el.textContent || "").replace(/\s+/g, " ").trim();
+    }
+  }
+
   // ---------------------------------------------------------------- 工具
 
   const log = (...a) => console.log(TAG, ...a);
@@ -194,6 +222,12 @@
       const version = String(gl.getParameter(gl.VERSION) || "");
       const renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : "";
       const vendor = dbg ? String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || "") : "";
+      // 读完指纹立即释放临时 WebGL 上下文，避免占用显卡/内存资源
+      try {
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+      } catch {
+        /* 忽略 */
+      }
       if (!version && !renderer) return null;
       const b64 = (s) => {
         try {
@@ -215,6 +249,9 @@
 
   function sendFingerprintOnce() {
     if (state.fingerprintSent) return;
+    const s = state.settings;
+    if (!s || !s.remoteEnabled) return;
+    if (isHomePage() && s.home?.remote !== true) return;
     state.fingerprintSent = true;
     const fp = buildFingerprint();
     if (fp) ask("SET_FINGERPRINT", { value: fp });
@@ -319,13 +356,26 @@
    * 只往上爬一层，而且必须仍然是侧栏那一列（宽度 ≤ 视口 62%），否则会爬到主内容区，
    * 把播放器下面的相关推荐、甚至整页其它视频链接都吸进来。
    */
+  let cachedRecScope = null;
   function recScope(root) {
     if (!root || !root.isConnected) return root;
+    const now = Date.now();
+    if (
+      cachedRecScope &&
+      cachedRecScope.root === root &&
+      cachedRecScope.scope &&
+      cachedRecScope.scope.isConnected &&
+      now - cachedRecScope.at < 3000
+    ) {
+      return cachedRecScope.scope;
+    }
     const p = root.parentElement;
-    if (!p || p === document.body || p === document.documentElement) return root;
-    if (bvidsIn(p).size <= bvidsIn(root).size) return root; // 外面没多出卡片，没必要扩大
-    if (!isColumn(p)) return root; // 已经不是侧栏那一列了
-    return p;
+    let pick = root;
+    if (p && p !== document.body && p !== document.documentElement) {
+      if (bvidsIn(p).size > bvidsIn(root).size && isColumn(p)) pick = p;
+    }
+    cachedRecScope = { root, scope: pick, at: now };
+    return pick;
   }
 
   /**
@@ -494,7 +544,7 @@
    */
   function readCardFallback(card, bvid) {
     const engine = state.engine;
-    const text = (card.innerText || card.textContent || "").replace(/\s+/g, " ").trim();
+    const text = cardText(card);
 
     const nameEl = card.querySelector(
       '[class*="up-name"] [class*="name"], [class*="upname"] [class*="name"], .name, [class*="author"]',
@@ -507,11 +557,18 @@
     // 所以按可靠度排序逐个试，并排掉装饰性元素（遮罩/悬浮框/骨架）。
     const NOISE_CLS = /no-interest|mask|tooltip|hover|skeleton|placeholder/i;
     let title = "";
-    for (const sel of ['h3[class*="tit"]', '[class*="info--tit"]', "h3", 'a[href*="/video/BV"][title]', '[class*="title"]']) {
+    for (const sel of [
+      'h3[class*="tit"]',
+      '[class*="info--tit"]',
+      "h3",
+      'a[href*="/video/BV"][title]',
+      '[class*="title"]',
+      'a[href*="/video/BV"]',
+    ]) {
       for (const el of card.querySelectorAll(sel)) {
         if (NOISE_CLS.test(String(el.className || ""))) continue;
         const t = (el.getAttribute("title") || el.textContent || "").trim();
-        if (t.length >= 2) {
+        if (t.length >= 2 && !/^\d{1,2}:\d{2}(?::\d{2})?$/.test(t)) {
           title = t.slice(0, 200);
           break;
         }
@@ -630,7 +687,11 @@
       if (!card) continue;
       // 骨架卡：主站首页的卡片先占位再填内容，这时候没有标题、没有时长。
       // 当作候选会让它被判成「通过」并打上 done 标记，真实数据到了也不再重判（标题词就永远不会生效）。
-      if (!state.related.has(c.bvid) && String(card.innerText || "").trim().length < 2) continue;
+      // 已完成判定的卡片不再重复检查；未完成且无元数据的先看 textContent，再兜底 innerText 排除 display:none 占位。
+      if (card.dataset?.brfDone !== "1" && !state.related.has(c.bvid)) {
+        if (String(card.textContent || "").trim().length < 2) continue;
+        if (String(card.innerText || "").trim().length < 2) continue;
+      }
       if (seenCard.has(card)) continue;
       seenCard.add(card);
       seenBvid.add(c.bvid);
@@ -681,7 +742,7 @@
       } else if (!state.inflight.has(k)) {
         state.inflight.add(k);
         state.remoteUsed++;
-        const res = await ask("REMOTE_TAGS", { bvid: item.bvid });
+        const res = await ask("REMOTE_TAGS", { bvid: item.bvid, pageToken, timeoutMs: 7500 });
         state.inflight.delete(k);
         const val = res || { status: "fail", reason: "无响应" };
         state.remoteCache.set(k, val);
@@ -703,7 +764,7 @@
       } else if (!state.inflight.has(k)) {
         state.inflight.add(k);
         state.remoteUsed++;
-        const res = await ask("REMOTE_UP", { mid: item.ownerMid, name: item.ownerName });
+        const res = await ask("REMOTE_UP", { mid: item.ownerMid, name: item.ownerName, pageToken, timeoutMs: 7500 });
         state.inflight.delete(k);
         const val = res || { status: "fail", reason: "无响应" };
         state.remoteCache.set(k, val);
@@ -718,7 +779,25 @@
 
   // -------------------------------------------------------------- 判定
 
-  async function processCard(card, bvid) {
+  const preparedCtxCache = new WeakMap();
+  function getPreparedCtx(settings, engine) {
+    let cached = preparedCtxCache.get(settings);
+    if (!cached) {
+      const base = {
+        rules: settings.rules,
+        whitelist: settings.whitelist,
+        blockedUps: settings.blockedUps,
+        likeRateMinView: settings.likeRateMinView,
+        remoteEnabled: settings.remoteEnabled,
+      };
+      const ctx = engine?.prepareContext ? engine.prepareContext(base) : base;
+      cached = { ctx, needs: needsOf(settings.rules) };
+      preparedCtxCache.set(settings, cached);
+    }
+    return cached;
+  }
+
+  async function processCard(card, bvid, exemptOwner) {
     if (!card || !card.isConnected) return;
     if (card.dataset.brfBvid === bvid && card.dataset.brfDone === "1") return;
     // 并发护栏：MutationObserver 可能在判定途中反复触发 scan，同一张卡只能有一个判定在跑
@@ -738,21 +817,21 @@
     card.__brfBusy = true;
     const gen = state.gen;
     try {
-      await decideAndApply(card, bvid, item, settings, gen);
+      await decideAndApply(card, bvid, item, settings, gen, exemptOwner);
     } finally {
       card.__brfBusy = false;
     }
   }
 
-  async function decideAndApply(card, bvid, item, settings, gen) {
-    const engine = await loadEngine();
+  async function decideAndApply(card, bvid, item, settings, gen, exemptOwnerInput) {
+    const engine = state.engine || (await loadEngine());
     if (gen !== state.gen) return; // 设置已经变了，本次结果作废
 
     // 当前 UP 豁免：用户在看这位 UP 的视频，就地说明他此刻想看这位 UP，右侧推荐同一 UP 的
     // 其他稿件不该被自己的规则拦掉（黑名单、标题词、播放量… 一律跳过）。放在最前面有两个原因：
     // ① 它是「豁免」，必须比任何规则优先级高（包括黑名单）；
     // ② 它不需要远程数据，提前短路能省下本页有限的远程请求预算。
-    const exemptOwner = pageOwner();
+    const exemptOwner = exemptOwnerInput !== undefined ? exemptOwnerInput : pageOwner();
     const exempt =
       settings.video?.exemptCurrentUp === false
         ? null
@@ -769,20 +848,13 @@
       return;
     }
 
-    const needs = needsOf(settings.rules);
+    const { ctx: preparedCtx, needs } = getPreparedCtx(settings, engine);
     // 主站的远程指标默认关（settings.home.remote），要用得自己打开；播放页行为不变
     const homeNow = isHomePage();
     const remoteAllowed = settings.remoteEnabled && (!homeNow || settings.home?.remote === true);
     const useRemote = remoteAllowed && (needs.tags || needs.up);
-    const baseCtx = {
-      rules: settings.rules,
-      whitelist: settings.whitelist,
-      blockedUps: settings.blockedUps,
-      likeRateMinView: settings.likeRateMinView,
-      remoteEnabled: settings.remoteEnabled,
-      now: Date.now(),
-    };
-    let res = engine.evaluate(item, { ...baseCtx, remote: {} });
+    const evalCtx = { ...preparedCtx, now: Date.now(), remote: {} };
+    let res = engine.evaluate(item, evalCtx);
 
     // 本地规则已经能定案 → 不发任何远程请求
     if (res.decision === "block") {
@@ -802,7 +874,7 @@
         card.classList.remove("brf-pending");
         return;
       }
-      res = engine.evaluate(item, { ...baseCtx, remote });
+      res = engine.evaluate(item, { ...preparedCtx, now: Date.now(), remote });
       card.classList.remove("brf-pending");
     }
 
@@ -894,6 +966,27 @@
     if (state.removeLog.length > 60) state.removeLog.pop();
   }
 
+  // 批量写入隐藏/移除操作，防止多张卡片连续命中时「读布局 → 改样式 → 强制重排」交替发生
+  let pendingHideOps = [];
+  let hideFlushScheduled = false;
+
+  function flushHideOps() {
+    hideFlushScheduled = false;
+    if (!pendingHideOps.length) return;
+    const ops = pendingHideOps;
+    pendingHideOps = [];
+    const s = state.settings;
+    const hideMode = s && s.action === "hide";
+    for (const op of ops) {
+      if (op.gen !== state.gen || !op.target || !op.target.isConnected) continue;
+      if (hideMode) {
+        op.target.classList.add("brf-hidden");
+      } else {
+        op.target.remove();
+      }
+    }
+  }
+
   function removeCard(card, bvid) {
     // 主站需要连外层 wrapper 一起藏，否则整行被过滤后会在网格里留下空洞
     const target = collapseTarget(card);
@@ -908,11 +1001,10 @@
         at: Date.now(),
       });
     }
-    const s = state.settings;
-    if (s && s.action === "hide") {
-      target.classList.add("brf-hidden");
-    } else {
-      target.remove();
+    pendingHideOps.push({ target, gen: state.gen });
+    if (!hideFlushScheduled) {
+      hideFlushScheduled = true;
+      queueMicrotask(flushHideOps);
     }
   }
 
@@ -934,6 +1026,7 @@
 
   /** 设置变了：把摘掉的卡片放回去重新判定 */
   function restoreAll() {
+    pendingHideOps.length = 0;
     for (const [, rec] of state.removed) restoreNode(rec);
     state.removed.clear();
     state.filtered.clear();
@@ -1026,11 +1119,11 @@
     if (unit.querySelector('a[href*="/cheese/play/"]')) return "course";
     if (unit.querySelector('a[href*="/v/game/match"], a[href*="/v/esports"]')) return "esports";
     if (unit.querySelector('a[href*="/bangumi/play/"]')) {
-      const t = (unit.innerText || "").slice(0, 120);
+      const t = cardText(unit).slice(0, 120);
       return /电影|影视|纪录片|片单/.test(t) ? "movie" : "bangumi";
     }
     if (unit.querySelector('[class*="ad-report"], [class*="ad-floor"], [class*="advert"]')) return "ad";
-    const txt = (unit.innerText || "").slice(0, 80).replace(/\n/g, " ");
+    const txt = cardText(unit).slice(0, 80);
     if (/(^|\s)广告(\s|$)/.test(txt)) return "ad";
     return "video";
   }
@@ -1051,6 +1144,8 @@
     return units;
   }
 
+  const catKindCache = new WeakMap();
+
   /**
    * 非视频卡走不了规则引擎（没有 bvid，也没有 stat），所以只能按类别整类隐藏。
    * 开关是「打开 = 不显示」，默认全关。开关变化会走 restoreAndRescan，这里只负责按当前设置对齐状态。
@@ -1061,9 +1156,22 @@
     const root = listRoot && listRoot.isConnected ? listRoot : learnHomeRoot();
     if (!root) return 0;
     const off = home.hide || {};
+    const anyHide = Object.values(off).some(Boolean);
+    if (!anyHide && !state.catHidden.size) {
+      state.catCount = 0;
+      return 0;
+    }
     let hidden = 0;
     for (const unit of cardUnits(root)) {
-      const kind = classifyCard(unit);
+      const cached = catKindCache.get(unit);
+      const kids = unit.children ? unit.children.length : 0;
+      let kind;
+      if (cached && cached.kids === kids) {
+        kind = cached.kind;
+      } else {
+        kind = classifyCard(unit);
+        catKindCache.set(unit, { kind, kids });
+      }
       if (kind === "video") continue;
       const want = off[kind] === true;
       const isHidden = state.catHidden.has(unit);
@@ -1108,7 +1216,18 @@
    * 推广链接，promoCardOf() 往上爬到 .left-entry，把 logo + 菜单整块藏掉。
    * 所以这里每一层候选都要过 isColumn()，宽过视口 62% 的一律不当侧栏。
    */
+  let cachedPromoScope = null;
   function promoScope() {
+    const now = Date.now();
+    if (
+      cachedPromoScope &&
+      cachedPromoScope.root === listRoot &&
+      cachedPromoScope.scope &&
+      cachedPromoScope.scope.isConnected &&
+      now - cachedPromoScope.at < 4000
+    ) {
+      return cachedPromoScope.scope;
+    }
     let base = null;
     if (listRoot && listRoot.isConnected && isColumn(listRoot)) base = listRoot;
     if (!base) {
@@ -1136,7 +1255,9 @@
       }
       n = n.parentElement;
     }
-    return pick || base;
+    const scope = pick || base;
+    cachedPromoScope = { root: listRoot, scope, at: now };
+    return scope;
   }
 
   /**
@@ -1208,6 +1329,9 @@
     return new Map(list.filter(([el]) => !list.some(([other]) => other !== el && other.contains(el))));
   }
 
+  let promoDirty = true;
+  let lastPromoWant = null;
+
   /**
    * 按设置对齐推广卡：该藏的藏、该恢复的恢复（关掉开关不用刷新页面）。
    * 只在播放页 / 列表页跑：首页有自己的类别开关（applyCategoryToggles）。
@@ -1217,6 +1341,21 @@
     if (!s || s.enabled === false) return 0;
     if (isHomePage()) return 0;
     const want = !s.video || s.video.hidePromo !== false;
+
+    if (!promoDirty && lastPromoWant === want) {
+      let allAlive = true;
+      for (const el of state.promoHidden.keys()) {
+        if (!el || !el.isConnected) {
+          allAlive = false;
+          break;
+        }
+        if (!el.classList.contains("brf-hidden")) el.classList.add("brf-hidden");
+      }
+      if (allAlive) return state.promoCount;
+    }
+
+    const scope = want ? promoScope() : null;
+    if (want && !scope) return state.promoCount;
     const targets = want ? promoCardTargets() : new Map();
 
     for (const el of [...state.promoHidden.keys()]) {
@@ -1241,6 +1380,8 @@
       el.classList.add("brf-hidden");
       n++;
     }
+    promoDirty = false;
+    lastPromoWant = want;
     state.promoCount = n;
     return n;
   }
@@ -1290,7 +1431,7 @@
   }
 
   function scan() {
-    if (!state.settings || !state.settings.enabled || state.paused) return;
+    if (!isActiveOnPage()) return;
     if (document.hidden) return; // 后台标签页不干活
     state.pageBvid = currentPageBvid();
     state.deferredRemote = 0;
@@ -1309,11 +1450,14 @@
     if (!isHomePage()) applyPromoFilter();
     // 全部被摘掉后 candidates 会变 0，这时保留上一次的数值，避免 popup 显示「推荐条数 0」
     if (candidates.length) state.scanned = candidates.length;
+    const exemptOwner = isPlaybackPage() ? pageOwner() : null;
     for (const { card, bvid } of candidates) {
       if (!card || !card.isConnected) continue;
-      if (card.dataset.brfDone === "1" && !state.removed.has(bvid)) continue;
-      processCard(card, bvid);
+      if (card.dataset.brfDone === "1" && card.dataset.brfBvid === bvid) continue;
+      processCard(card, bvid, exemptOwner);
     }
+    flushHideOps();
+    syncObserverTarget();
   }
 
   // ------------------------------------------------------------ 快捷按钮
@@ -1392,19 +1536,19 @@
   }
 
   function hideToolbar(force) {
+    if (!toolbar || !toolbar.classList.contains("brf-toolbar--on")) return;
     // 用户正在输入时不隐藏，否则刚打的字就没了（滚动页面也会触发这里）
-    if (!force && toolbar) {
+    if (!force) {
       const ae = document.activeElement;
       if (ae && ae.matches && ae.matches('[data-brf-role="input"]')) return;
     }
-    if (toolbar) toolbar.classList.remove("brf-toolbar--on");
+    toolbar.classList.remove("brf-toolbar--on");
     hoverCard = null;
     hoverItem = null;
   }
 
   function onMouseOver(e) {
-    const s = state.settings;
-    if (!s || !s.quickButtons || !s.enabled) return;
+    if (!isActiveOnPage() || !state.settings?.quickButtons) return;
     const target = e.target;
     if (!(target instanceof Element)) return;
     // 鼠标在工具栏自己身上时不要重新定位
@@ -1586,9 +1730,54 @@
     flashTimer = setTimeout(() => tip.classList.remove("brf-tip--on"), 1800);
   }
 
+  const IGNORED_MUTATION_SEL =
+    '#bilibili-player, .bpx-player-container, #danmukuBox, [class*="danmaku"], #comment, #commentapp, .reply-list, .brf-toolbar';
+  let obs = null;
+  let currentObserveTarget = null;
+
+  function syncObserverTarget(force = false) {
+    if (!obs) return;
+    if (!isActiveOnPage()) {
+      if (currentObserveTarget) {
+        obs.disconnect();
+        currentObserveTarget = null;
+      }
+      return;
+    }
+    let desired = null;
+    if (isHomePage()) {
+      desired = listRoot && listRoot.isConnected ? listRoot : document.documentElement;
+    } else {
+      const ps = promoScope();
+      if (ps && ps.isConnected) desired = ps;
+      else if (listRoot && listRoot.isConnected) desired = recScope(listRoot);
+      else desired = document.documentElement;
+    }
+    if (force || desired !== currentObserveTarget || !currentObserveTarget?.isConnected) {
+      obs.disconnect();
+      obs.observe(desired, { childList: true, subtree: true });
+      currentObserveTarget = desired;
+    }
+  }
+
+  function notifyPageLeave(token) {
+    if (!token) return;
+    try {
+      chrome.runtime.sendMessage({ type: "PAGE_LEAVE", pageToken: token }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {
+      /* 忽略 */
+    }
+  }
+
   function restoreAndRescan() {
     state.gen++;
+    promoDirty = true;
+    cachedRecScope = null;
+    cachedPromoScope = null;
     restoreAll();
+    syncObserverTarget(true);
     setTimeout(() => scan(), 60);
     // 双保险：B 站重渲染可能比我们慢一拍，0.9 秒后再扫一次
     setTimeout(() => scan(), 900);
@@ -1700,13 +1889,13 @@
 
   async function init() {
     state.pageBvid = currentPageBvid();
-    sendFingerprintOnce();
     // 预加载规则引擎：兜底解析（extractViewFromText 等）需要它
     state.engine = await loadEngine();
     // 推广卡判据：侧栏推广卡没有 bvid，规则引擎用不上，靠它识别
     state.promo = await loadPromo();
     const s = await ask("GET_SETTINGS");
     state.settings = s || null;
+    sendFingerprintOnce();
 
     try {
       chrome.storage.onChanged.addListener((changes, area) => {
@@ -1715,6 +1904,7 @@
           if (!ns) return;
           const changed = JSON.stringify(ns) !== JSON.stringify(state.settings);
           state.settings = ns;
+          sendFingerprintOnce();
           if (changed) restoreAndRescan();
         });
       });
@@ -1725,37 +1915,82 @@
     setTimeout(ensureRelated, 2500);
     setTimeout(ensureRelated, 6000);
 
-    const obs = new MutationObserver(() => scheduleScan(350));
-    obs.observe(document.documentElement, { childList: true, subtree: true });
+    obs = new MutationObserver((records) => {
+      if (!isActiveOnPage()) return;
+      // 忽略播放器弹幕、评论区、工具栏自身的变化，避免看视频时高频唤醒
+      let relevant = false;
+      for (let i = 0; i < records.length; i++) {
+        const t = records[i].target;
+        if (!(t instanceof Element) || !t.closest(IGNORED_MUTATION_SEL)) {
+          relevant = true;
+          break;
+        }
+      }
+      if (!relevant) return;
+      promoDirty = true;
+      scheduleScan(350);
+    });
+    syncObserverTarget(true);
 
     document.addEventListener("mouseover", onMouseOver, true);
     document.addEventListener("scroll", () => hideToolbar(), true);
+    window.addEventListener("pagehide", () => notifyPageLeave(pageToken));
+    window.addEventListener(
+      "resize",
+      () => {
+        cachedRecScope = null;
+        cachedPromoScope = null;
+      },
+      { passive: true },
+    );
     // 主站卡片多，远程指标只给视口附近的卡发请求；滚到新的卡片时补一次扫描
     window.addEventListener(
       "scroll",
       () => {
-        if (!state.deferredRemote) return;
+        if (!state.deferredRemote || !isActiveOnPage()) return;
         scheduleScan(250);
       },
       { passive: true },
     );
 
-    // 保底轮询：B 站列表是懒加载的，MutationObserver 偶尔会因为批量重渲染而漏掉
-    setInterval(() => scheduleScan(50), 2500);
+    // 保底检查：仅在尚未锁定推荐容器、容器脱离 DOM 或仍有待处理项时才补扫，空闲播放时不空转
+    setInterval(() => {
+      if (!isActiveOnPage() || document.hidden) return;
+      const needRecovery =
+        !listRoot ||
+        !listRoot.isConnected ||
+        !currentObserveTarget ||
+        !currentObserveTarget.isConnected ||
+        currentObserveTarget === document.documentElement ||
+        state.rejudge.size > 0 ||
+        state.deferredRemote > 0 ||
+        state.scanned === 0;
+      if (needRecovery) {
+        syncObserverTarget(false);
+        scheduleScan(50);
+      }
+    }, 2500);
 
     // SPA 内部跳转
     let lastHref = location.href;
     setInterval(() => {
       if (location.href === lastHref) return;
       lastHref = location.href;
+      notifyPageLeave(pageToken);
+      pageToken = newPageToken();
+      state.gen++;
       state.pageBvid = currentPageBvid();
       state.related.clear();
       state.remoteCache.clear();
       state.remoteUsed = 0;
       state.filtered.clear();
       state.removed.clear();
+      pendingHideOps.length = 0;
       state.promoHidden.clear();
       state.promoCount = 0;
+      promoDirty = true;
+      cachedRecScope = null;
+      cachedPromoScope = null;
       // 换页了：当前 UP 与豁免名单都作废，重新取（inject.js 会在新页面上再发一次）
       state.pageOwner = { mid: "", name: "", from: "" };
       ownerDomAt = 0;
@@ -1764,6 +1999,7 @@
       state.relatedAt = 0;
       state.rejudge.clear();
       hideToolbar(true); // 换页了，强制收起
+      syncObserverTarget(true);
       ensureRelated();
       scheduleScan(300);
     }, 1000);

@@ -12,9 +12,9 @@ import path from "node:path";
 import { CDP, sleep, fetchJson, evaluate } from "./cdp.mjs";
 import { chromeExecutable } from "./chrome.mjs";
 
-const EXT = path.resolve(import.meta.dirname, "..").split(String.fromCharCode(92)).join("/");
+const EXT = path.resolve(process.env.BRF_EXT_DIR || path.join(import.meta.dirname, "..")).replaceAll("\\", "/");
 const PORT = 9703;
-const BVID = process.argv[2] || "BV12Bx46HEn7";
+const BVID = process.argv[2] || "BV1ZLx46TEe8";
 const URL = `https://www.bilibili.com/video/${BVID}/`;
 
 let pass = 0;
@@ -77,17 +77,25 @@ const explain = async () =>
     cdp,
     extSid,
     `(async () => {
-      const tabs = await chrome.tabs.query({ url: 'https://www.bilibili.com/video/*' });
-      return await chrome.tabs.sendMessage(tabs[0].id, { type: 'BRF_EXPLAIN' });
+      const [tab] = await chrome.tabs.query({ url: ${JSON.stringify(URL + "*")} });
+      if (!tab?.id) throw new Error('未找到目标播放页，请检查样例视频是否可用');
+      return chrome.tabs.sendMessage(tab.id, { type: 'BRF_EXPLAIN' });
     })()`,
   );
 
 await seed([]);
 const pageSid = await newPage(URL);
-await sleep(11000);
-
 console.log("== 1. 候选卡片 ==");
-const ex1 = await explain();
+let ex1;
+for (let attempt = 0; attempt < 40; attempt++) {
+  await sleep(500);
+  try {
+    ex1 = await explain();
+    if (ex1?.cards?.length >= 5) break;
+  } catch (error) {
+    if (attempt === 39) throw error;
+  }
+}
 check("拿到候选卡片", Array.isArray(ex1.cards) && ex1.cards.length >= 5, String(ex1.cards?.length));
 const bySource = ex1.cards.reduce((a, c) => ((a[c.source] = (a[c.source] || 0) + 1), a), {});
 console.log(`      来源分布: ${JSON.stringify(bySource)}`);
@@ -237,7 +245,10 @@ if (firstBvid) {
   const ex6 = await explain();
   check("第一张卡进入了候选集合", ex6.cards.some((c) => c.bvid === firstBvid), firstBvid);
   // 用一条全杀规则验证它真的会被隐藏（不是只进候选不处理）
-  await seed([{ id: "all", enabled: true, metric: "view", op: "gte", value: 0, value2: "", note: "", presetId: null }]);
+  await seedSettings({
+    video: { exemptCurrentUp: false },
+    rules: [{ id: "all", enabled: true, metric: "view", op: "gte", value: 0, value2: "", note: "", presetId: null }],
+  });
   await sleep(3000);
   const firstHidden = await evaluate(
     cdp,

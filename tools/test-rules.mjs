@@ -8,6 +8,7 @@ import {
   parseDuration,
   computeRates,
   evaluate,
+  prepareContext,
   exemptCurrentOwner,
   ruleMatches,
   needsRemote,
@@ -536,6 +537,44 @@ check(
   "显式关掉不会被归一成开",
   normalizeSettings({ video: { exemptCurrentUp: false } }).video.exemptCurrentUp === false,
 );
+
+section("17. prepareContext 预编译与大词表性能");
+{
+  const kws = Array.from({ length: 5000 }, (_, i) => `屏蔽词_${i}`);
+  kws.push("ai批量", " 尾空格 ");
+  const rawCtx = {
+    rules: [
+      { id: "r1", enabled: true, metric: "titleKeyword", op: "contains", value: kws },
+      { id: "r2", enabled: true, metric: "titleKeyword", op: "regex", value: ["^测试\\d+$", "[非法正则"] },
+      { id: "r3", enabled: true, metric: "duration", op: "lt", value: 60 },
+    ],
+    whitelist: { upMids: ["999"], upNames: ["白名单UP"], titleKeywords: ["白名单词"], tagKeywords: ["良心"] },
+    blockedUps: { mids: ["888"], names: ["黑名单UP"] },
+    now: Date.now(),
+  };
+  const prep = prepareContext(rawCtx);
+  const cases = [
+    { bvid: "BV1", title: "普通标题", duration: 120, ownerMid: "1", ownerName: "路人" },
+    { bvid: "BV2", title: "这是AI批量视频", duration: 120, ownerMid: "1", ownerName: "路人" },
+    { bvid: "BV3", title: "含尾空格的视频", duration: 120, ownerMid: "1", ownerName: "路人" },
+    { bvid: "BV4", title: "测试123", duration: 120, ownerMid: "1", ownerName: "路人" },
+    { bvid: "BV5", title: "普通标题", duration: 120, ownerMid: "888", ownerName: "路人" },
+    { bvid: "BV6", title: "普通标题", duration: 120, ownerMid: "2", ownerName: "黑名单UP" },
+    { bvid: "BV7", title: "含白名单词的AI批量", duration: 10, ownerMid: "888", ownerName: "黑名单UP" },
+    { bvid: "BV8", title: "AI批量", duration: 10, ownerMid: "999", ownerName: "路人" },
+  ];
+  const allMatch = cases.every((c) => {
+    const a = evaluate(c, rawCtx);
+    const b = evaluate(c, prep);
+    return a.decision === b.decision && a.reason === b.reason;
+  });
+  check("prepareContext 与未预编译 evaluate 判定及原因完全一致", allMatch);
+
+  const t0 = performance.now();
+  for (let i = 0; i < 40; i++) evaluate(cases[0], prep);
+  const dt = performance.now() - t0;
+  check(`5000 词条预编译后 40 次判定耗时合理 (${dt.toFixed(1)}ms)`, dt < 50, `${dt.toFixed(1)}ms`);
+}
 
 // ---------------------------------------------------------------------------
 console.log(`\n${fail === 0 ? "全部通过" : `${fail} 项失败`}  (${pass} passed, ${fail} failed)`);
