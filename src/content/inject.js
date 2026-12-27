@@ -10,7 +10,12 @@
   window.__brfInjected = true;
 
   const CHANNEL = "__BRF__";
-  const WATCHED = /\/x\/web-interface\/(?:archive\/)?(?:related|wbi\/index\/top\/feed\/rcmd|index\/top\/feed\/rcmd)/i;
+  const WATCHED = /\/x\/web-interface\/(?:(?:archive\/)?related|(?:wbi\/)?index\/top\/feed\/rcmd|(?:wbi\/)?search\/(?:type|all\/v2))/i;
+  const isPlaybackPage = () => {
+    if (location.hostname !== "www.bilibili.com") return false;
+    const p = location.pathname;
+    return p.startsWith("/video/") || p.startsWith("/list/");
+  };
 
   const publishedSigs = new Set();
 
@@ -40,7 +45,7 @@
    * 所以这里做通用递归采集，各源在 content.js 里按 bvid 合并、空字段不覆盖。
    */
   function harvest(root, out, depth, seen) {
-    if (!root || depth > 4 || out.length >= 12) return out;
+    if (!root || depth > 6 || out.length >= 12) return out;
     if (typeof root !== "object") return out;
     if (seen.has(root)) return out;
     seen.add(root);
@@ -55,27 +60,78 @@
     }
 
     for (const k of Object.keys(root)) {
-      // 跳过几个体积大且与推荐无关的字段，省点开销
-      if (k === "player" || k === "constants" || k === "abtest" || k === "nanoTheme" || k === "insertScripts") continue;
+      // 跳过几个体积大且与推荐/搜索结果无关的字段，省点开销
+      if (
+        k === "player" ||
+        k === "constants" ||
+        k === "abtest" ||
+        k === "nanoTheme" ||
+        k === "insertScripts" ||
+        k === "kvStore" ||
+        k === "abtestStore" ||
+        k === "searchLoginGuide"
+      ) {
+        continue;
+      }
       harvest(root[k], out, depth + 1, seen);
     }
     return out;
   }
 
-  /** 从 SSR 初始状态里取推荐列表（支持多种页面形态） */
-  function readInitialState() {
-    const st = window.__INITIAL_STATE__;
-    if (!st) return false;
+  /** 把搜索页 result 数组（直接视频数组或分组数组）解包成视频条目列表 */
+  function unwrapSearchResult(res) {
+    if (!Array.isArray(res) || !res.length) return [];
+    const direct = res.filter((x) => x && typeof x === "object" && typeof x.bvid === "string" && x.bvid.startsWith("BV"));
+    if (direct.length) return direct;
+    const merged = [];
+    for (const g of res) {
+      if (!g || typeof g !== "object" || !Array.isArray(g.data)) continue;
+      for (const x of g.data) {
+        if (x && typeof x === "object" && typeof x.bvid === "string" && x.bvid.startsWith("BV")) merged.push(x);
+      }
+    }
+    return merged;
+  }
 
-    const lists = harvest(st, [], 0, new Set());
-    if (!lists.length) return false;
-
+  /** 从搜索页 window.__pinia 读取首屏 SSR 视频列表（综合页与视频标签页） */
+  function readPiniaState() {
+    const p = window.__pinia;
+    if (!p || typeof p !== "object") return false;
     let published = 0;
+    const allRes = unwrapSearchResult(p.searchResponse?.searchAllResponse?.result);
+    if (allRes.length) {
+      publish(allRes, "pinia");
+      published++;
+    }
+    const typeRes = unwrapSearchResult(p.searchTypeResponse?.searchTypeResponse?.result);
+    if (typeRes.length) {
+      publish(typeRes, "pinia");
+      published++;
+    }
+    if (published > 0) return true;
+    const lists = harvest(p, [], 0, new Set());
     for (const list of lists) {
-      publish(list, "initial-state");
+      publish(list, "pinia");
       published++;
     }
     return published > 0;
+  }
+
+  /** 从 SSR 初始状态里取推荐/搜索列表（支持多种页面形态） */
+  function readInitialState() {
+    const st = window.__INITIAL_STATE__;
+    if (st) {
+      const lists = harvest(st, [], 0, new Set());
+      if (lists.length) {
+        let published = 0;
+        for (const list of lists) {
+          publish(list, "initial-state");
+          published++;
+        }
+        return published > 0;
+      }
+    }
+    return readPiniaState();
   }
 
   /** 当前播放的是哪个视频（与 content.js 的 currentPageBvid 保持一致） */
@@ -152,6 +208,10 @@
         if (arr.length) return arr;
       }
       if (c && typeof c === "object") {
+        if (Array.isArray(c.result)) {
+          const fromRes = unwrapSearchResult(c.result);
+          if (fromRes.length) return fromRes;
+        }
         for (const key of ["list", "item", "items", "archives", "related", "data"]) {
           const v = c[key];
           if (Array.isArray(v)) {
@@ -260,6 +320,7 @@
   }
   function startOwnerPoll() {
     if (ownerTimer) clearInterval(ownerTimer);
+    if (!isPlaybackPage()) return;
     ownerTries = 0;
     ownerTimer = setInterval(ownerTick, 250);
     ownerTick();

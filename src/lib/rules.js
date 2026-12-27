@@ -21,7 +21,40 @@ import { METRICS, OPERATORS, metricKind, isRemoteMetric } from "./metrics.js";
  */
 
 /**
- * related 接口 / SSR 条目 → 内部 Item。
+ * 清洗搜索结果里的标题：去掉高亮 `<em class="keyword">...</em>` 标签并解码常见 HTML 实体。
+ * 仅在搜索数据结构或字符串含 `<em>` 标签时启用，避免误伤普通 related 标题里的字面 `<` / `&`。
+ */
+export function cleanSearchTitle(title, isSearchShape = false) {
+  const s = String(title ?? "");
+  if (!s) return "";
+  if (!isSearchShape && !/<\/?em\b/i.test(s)) return s;
+  return s
+    .replace(/<\/?em(?:\s+[^>]*)?>/gi, "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+/**
+ * 解析时长为秒数，解析失败返回 null（绝不用 0 兜底）。
+ * 兼容播放页数字秒和搜索页字符串（如 "0:18"、"03:17:23"、"2398:14"）。
+ */
+export function parseDurationOrNull(v) {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string") {
+    const s = v.trim();
+    if (!/^\d+:\d{2}(?::\d{2})?$/.test(s)) return null;
+    const parts = s.split(":").map((p) => parseInt(p, 10));
+    if (parts.some((n) => !Number.isFinite(n))) return null;
+    return parts.reduce((acc, n) => acc * 60 + n, 0);
+  }
+  return null;
+}
+
+/**
+ * related 接口 / SSR / 搜索页条目 → 内部 Item。
  *
  * 重要：拿不到的字段一律给 null，绝不用 0 兵底。
  * 因为「未知」和「真的是 0」在规则引擎里必须区分开：前者不参与判定，后者才是一个有效值。
@@ -31,21 +64,32 @@ export function itemFromRelated(raw) {
   if (!raw || !raw.bvid) return null;
   const stat = raw.stat || {};
   const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const isSearchRaw = raw.type === "video" || typeof raw.play === "number" || typeof raw.arcurl === "string";
+  let tags = null;
+  if (Array.isArray(raw.tags)) {
+    tags = raw.tags.map((t) => t.tag_name ?? t);
+  } else if (typeof raw.tag === "string" && raw.tag.trim()) {
+    const parsed = raw.tag
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    tags = parsed.length ? parsed : null;
+  }
   return {
     bvid: raw.bvid,
     aid: raw.aid ?? null,
-    title: raw.title || "",
-    duration: num(raw.duration),
-    view: num(stat.view),
-    like: num(stat.like),
-    coin: num(stat.coin),
-    favorite: num(stat.favorite),
-    reply: num(stat.reply),
+    title: cleanSearchTitle(raw.title || "", isSearchRaw),
+    duration: parseDurationOrNull(raw.duration),
+    view: num(stat.view) ?? num(raw.play),
+    like: num(stat.like) ?? num(raw.like),
+    coin: num(stat.coin) ?? num(raw.coin),
+    favorite: num(stat.favorite) ?? num(raw.favorites),
+    reply: num(stat.reply) ?? num(raw.review),
     pubdate: num(raw.pubdate),
-    ownerName: raw.owner?.name || "",
-    ownerMid: raw.owner?.mid ?? "",
-    tname: raw.tname || raw.tnamev2 || "",
-    tags: Array.isArray(raw.tags) ? raw.tags.map((t) => t.tag_name ?? t) : null,
+    ownerName: raw.owner?.name || raw.author || "",
+    ownerMid: raw.owner?.mid ?? raw.mid ?? "",
+    tname: raw.tname || raw.tnamev2 || raw.typename || "",
+    tags,
     source: "api",
   };
 }
@@ -562,7 +606,9 @@ export function evaluate(item, ctx) {
   for (const rule of rules) {
     if (!METRICS[rule.metric]) continue;
 
-    if (isRemoteMetric(rule.metric)) {
+    // 搜索接口自带 tag 数组，本地已有 tags 时无需等待远程请求，也不受 remoteEnabled 限制
+    const hasLocalTags = rule.metric === "tagKeyword" && Array.isArray(item.tags);
+    if (isRemoteMetric(rule.metric) && !hasLocalTags) {
       const status = context.remoteEnabled === false ? "off" : remoteStatusOf(rule.metric, context);
       if (status === "off" || status === "fail") continue; // 拿不到就不参与，绝不误杀
       if (status === "pending") {

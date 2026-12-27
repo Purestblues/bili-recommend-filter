@@ -6,380 +6,566 @@
   <link rel="stylesheet" href="options.css" />
 </head>
 <body>
-  <header class="top">
-    <div class="brand">
-      <img src="../../assets/icon48.png" alt="" width="28" height="28" />
-      <div>
-        <h1>B站推荐过滤</h1>
-        <p class="sub">过滤播放页右侧推荐、首页推荐流与运营推广卡</p>
+  <div class="app-shell">
+    <!-- 左侧导航栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="../../assets/icon48.png" alt="" width="28" height="28" />
+        <div>
+          <h1>B站推荐过滤</h1>
+          <p class="sub">规则 · 范围 · 云同步</p>
+        </div>
+      </div>
+
+      <div class="master-row">
+        <label class="switch">
+          <span>全局总开关</span>
+          <input type="checkbox" id="masterEnabled" />
+        </label>
+      </div>
+
+      <nav class="tabs" id="tabs" aria-label="管理导航">
+        <div class="nav-group">
+          <div class="nav-eyebrow">过滤核心</div>
+          <button class="tab is-active" data-tab="rules">
+            <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+            <span>过滤策略</span>
+          </button>
+          <button class="tab" data-tab="lists">
+            <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>黑白名单</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-eyebrow">生效范围</div>
+          <button class="tab" data-tab="pages">
+            <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            <span>生效页面</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-eyebrow">系统与数据</div>
+          <button class="tab" data-tab="sync">
+            <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+            <span>云同步与备份</span>
+          </button>
+          <button class="tab" data-tab="advanced">
+            <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            <span>行为与高级</span>
+          </button>
+          <button class="tab" data-tab="log">
+            <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <span>命中日志</span>
+          </button>
+        </div>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="nav-eyebrow" style="padding-left:2px;">界面主题</div>
+        <div class="theme-track" id="themeTrack" role="group" aria-label="界面主题">
+          <button type="button" class="theme-btn" data-theme-opt="auto">自动</button>
+          <button type="button" class="theme-btn" data-theme-opt="light">浅色</button>
+          <button type="button" class="theme-btn" data-theme-opt="dark">深色</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 右侧工作区 -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="page-heading">
+          <h2 id="pageTitle">过滤策略</h2>
+          <p class="sub" id="pageSub">管理规则表、批量关键词与预设规则包，三者共享同一份规则数据</p>
+        </div>
+        <div class="top-actions">
+          <span id="saveState" class="save-state">已保存</span>
+          <button class="btn btn-primary save-btn" id="saveNow" title="把当前所有修改立即写入并生效（Ctrl+S）">
+            保存
+          </button>
+        </div>
+      </header>
+
+      <main>
+        <!-- 1. 过滤策略（合并规则表 / 批量关键词 / 预设包） -->
+        <section class="panel is-active" id="panel-rules">
+          <div class="sub-toolbar">
+            <div class="segmented" id="ruleSubTabs" role="tablist">
+              <button type="button" class="seg-btn is-active" data-sub="rules">规则表</button>
+              <button type="button" class="seg-btn" data-sub="keywords">批量关键词</button>
+              <button type="button" class="seg-btn" data-sub="presets">预设规则包</button>
+            </div>
+            <button class="btn btn-primary" id="addRule">+ 添加规则</button>
+          </div>
+
+          <div class="card sub-panel is-active" id="sub-rules">
+            <div class="panel-head">
+              <div>
+                <h3>过滤规则</h3>
+                <p class="hint">
+                  任一规则命中即过滤（OR 语义），优先级低于白名单与当前 UP 豁免。数值规则的阈值单位见下拉框右侧。
+                </p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="rules">
+                <thead>
+                  <tr>
+                    <th class="col-on">启用</th>
+                    <th class="col-metric">指标</th>
+                    <th class="col-op">条件</th>
+                    <th class="col-value">阈值 / 关键词</th>
+                    <th class="col-note">备注</th>
+                    <th class="col-del"></th>
+                  </tr>
+                </thead>
+                <tbody id="ruleRows"></tbody>
+              </table>
+              <p class="empty" id="rulesEmpty">还没有任何规则。点右上角「+ 添加规则」，或切到「预设规则包」一键导入。</p>
+            </div>
+            <div class="footer-note">
+              <strong>提示：</strong>互动率（点赞率/投币率等）在播放量低于「行为与高级 → 互动率最小样本」时视为不可信，不参与判定，避免把刚发布的小播放量视频误判成低质。
+            </div>
+          </div>
+
+          <div class="card sub-panel" id="sub-keywords">
+            <div class="panel-head">
+              <div>
+                <h3>批量关键词</h3>
+                <p class="hint">一行一个词，也可以用逗号、顿号、分号分隔。自动切分去重，不区分大小写；与规则表里的「包含任意」是同一份数据。</p>
+              </div>
+            </div>
+            <div class="kw-grid">
+              <div class="kw-card">
+                <h4>标题关键词</h4>
+                <p class="hint">标题里出现任意一个词 → 过滤</p>
+                <textarea id="kwTitle" rows="8" placeholder="AI批量&#10;日更&#10;一键生成"></textarea>
+                <div class="kw-preview" id="kwTitlePreview"></div>
+                <div class="kw-foot"><span id="kwTitleCount">0 个词</span></div>
+              </div>
+              <div class="kw-card">
+                <h4>UP主名关键词</h4>
+                <p class="hint">UP 主昵称里出现任意一个词 → 过滤</p>
+                <textarea id="kwUp" rows="8" placeholder="搬运&#10;合集"></textarea>
+                <div class="kw-preview" id="kwUpPreview"></div>
+                <div class="kw-foot"><span id="kwUpCount">0 个词</span></div>
+              </div>
+              <div class="kw-card">
+                <h4>标签关键词 <span class="badge-remote">搜索页免请求</span></h4>
+                <p class="hint">视频标签里出现任意一个词 → 过滤（搜索页自带标签；播放页/首页需请求接口，有缓存）</p>
+                <textarea id="kwTag" rows="8" placeholder="AI生成&#10;纯AI"></textarea>
+                <div class="kw-preview" id="kwTagPreview"></div>
+                <div class="kw-foot"><span id="kwTagCount">0 个词</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card sub-panel" id="sub-presets">
+            <div class="panel-head">
+              <div>
+                <h3>预设规则包</h3>
+                <p class="hint">点「导入」会把预设展开成普通规则追加进规则表，之后可以随意修改或删除。重复的规则不会重复导入。</p>
+              </div>
+            </div>
+            <div class="preset-grid" id="presetGrid"></div>
+          </div>
+        </section>
+
+        <!-- 2. 黑白名单 -->
+        <section class="panel" id="panel-lists">
+          <div class="card">
+            <div class="panel-head">
+              <div>
+                <h3>白名单（最高优先级放行）</h3>
+                <p class="hint">命中白名单的视频永远不会被过滤，优先于黑名单与所有规则。</p>
+              </div>
+            </div>
+            <div class="lists">
+              <div class="list-card">
+                <h4>UP 主 mid</h4>
+                <p class="hint">一行一个数字 mid，最精确</p>
+                <textarea id="wlMids" rows="5" placeholder="12345678"></textarea>
+              </div>
+              <div class="list-card">
+                <h4>UP 主名</h4>
+                <p class="hint">一行一个名字片段</p>
+                <textarea id="wlNames" rows="5" placeholder="影视飓风"></textarea>
+              </div>
+              <div class="list-card">
+                <h4>标题词</h4>
+                <p class="hint">标题含这些词就放行</p>
+                <textarea id="wlTitles" rows="5"></textarea>
+              </div>
+              <div class="list-card">
+                <h4>标签词</h4>
+                <p class="hint">标签含这些词就放行</p>
+                <textarea id="wlTags" rows="5"></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="panel-head">
+              <div>
+                <h3>黑名单（已屏蔽的 UP）</h3>
+                <p class="hint">优先级仅次于白名单。在卡片悬浮快捷按钮点「屏蔽此UP」会自动写入这里。</p>
+              </div>
+            </div>
+            <div class="two-col">
+              <div class="field">
+                <label for="blMids">UP 主 mid（一行一个）</label>
+                <textarea id="blMids" rows="6" placeholder="mid，一行一个"></textarea>
+              </div>
+              <div class="field">
+                <label for="blNames">UP 主昵称（一行一个）</label>
+                <textarea id="blNames" rows="6" placeholder="名字，一行一个"></textarea>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. 生效页面（播放页 / 主站首页 / 搜索页） -->
+        <section class="panel" id="panel-pages">
+          <div class="pages-grid">
+            <!-- 播放页 -->
+            <div class="card">
+              <div class="page-card-head">
+                <h3>播放页 / 列表页</h3>
+                <span class="scope-pill">/video/* · /list/*</span>
+              </div>
+              <div class="field-stack">
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="videoExemptUp" /> 不过滤当前视频 UP 的其他投稿</label>
+                  <p class="hint">
+                    默认开。正在看某位 UP 的视频时，右侧推荐里这位 UP 的其它稿件直接放行（含黑名单与所有规则），且不占用远程请求预算。
+                  </p>
+                </div>
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="videoHidePromo" /> 隐藏右侧运营推广卡与广告横幅</label>
+                  <p class="hint">
+                    默认开。隐藏指向活动页、带 specialRecommend 或广告位 class 的推广卡；普通视频、番剧、直播、课程、漫画一律不碰。
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <!-- 主站首页 -->
+            <div class="card">
+              <div class="page-card-head">
+                <h3>主站首页</h3>
+                <span class="scope-pill">www.bilibili.com/</span>
+              </div>
+              <div class="field-stack">
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="homeEnabled" /> 在首页也过滤推荐</label>
+                  <p class="hint">默认开。关掉后首页完全不管，不影响播放页与搜索页。</p>
+                </div>
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="homeRemote" /> 首页也使用需要额外请求的指标</label>
+                  <p class="hint">默认关。开启后仅对视口附近卡片懒取，并受每页请求上限约束。</p>
+                </div>
+                <div class="field">
+                  <label>按类别隐藏（勾上 = 首页不显示）</label>
+                  <p class="hint">这些卡片没有 bvid 与完整统计数据，只能按类别整类隐藏。</p>
+                  <div class="checks checks--grid" id="homeCategories"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 搜索页 -->
+            <div class="card">
+              <div class="page-card-head">
+                <h3>搜索页</h3>
+                <span class="scope-pill">search.bilibili.com</span>
+              </div>
+              <div class="field-stack">
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="searchEnabled" /> 在搜索页也过滤结果</label>
+                  <p class="hint">默认开。关掉后搜索页完全不管，规则表仍作用于播放页与首页。</p>
+                </div>
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="searchHidePromo" /> 隐藏商业推广卡与顶部广告横幅</label>
+                  <p class="hint">默认开。隐藏网格里无 bvid 的商业推广卡与顶部广告/活动横幅，不动番剧、影视和 UP 主。</p>
+                </div>
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="searchRemote" /> 搜索页也使用需要额外请求的指标</label>
+                  <p class="hint">
+                    默认关。搜索接口自带视频标签，「标签关键词」无需开启即可零请求生效；这里主要控制「UP 主投稿频率」。
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. 云同步与备份（WebDAV / S3 + 云端快照 + 加密导入导出） -->
+        <section class="panel" id="panel-sync">
+          <!-- 卡片 A：多端云同步 -->
+          <div class="card">
+            <div class="panel-head">
+              <div>
+                <h3>多端云同步</h3>
+                <p class="hint">
+                  支持 WebDAV 与 S3 协议（两种协议配置各自独立保存）。浏览器启动时自动拉取并合并一次；本机改动点「立即同步」或下次启动上传。
+                </p>
+              </div>
+              <div class="segmented" id="syncProviderSeg" role="tablist" aria-label="同步协议">
+                <button type="button" class="seg-btn is-active" id="syncProviderWebdav" data-provider="webdav">WebDAV</button>
+                <button type="button" class="seg-btn" id="syncProviderS3" data-provider="s3">S3 协议</button>
+              </div>
+              <select id="syncProvider" hidden>
+                <option value="webdav">webdav</option>
+                <option value="s3">s3</option>
+              </select>
+            </div>
+
+            <div class="field-stack">
+              <div class="form">
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="syncEnabled" /> 开启多端云同步</label>
+                  <p class="hint">开启后，每次启动浏览器会自动与当前所选协议的云端合并。</p>
+                </div>
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="syncPrefs" /> 同时同步页面与高级偏好</label>
+                  <p class="hint">默认关（仅同步规则与黑白名单）。勾选后播放页、主站、搜索页开关、主题与高级参数也会跨端同步。</p>
+                </div>
+              </div>
+
+              <!-- WebDAV 字段组 -->
+              <div class="provider-fields" id="syncFieldsWebdav">
+                <div class="field">
+                  <label for="syncUrl">WebDAV 服务器地址</label>
+                  <input type="text" id="syncUrl" placeholder="https://dav.jianguoyun.com/dav/" autocomplete="off" spellcheck="false" />
+                  <p class="hint">填到 WebDAV 根目录为止，带不带结尾斜杠均可。</p>
+                </div>
+                <div class="field">
+                  <label for="syncDir">远端目录</label>
+                  <input type="text" id="syncDir" placeholder="bili-recommend-filter" autocomplete="off" spellcheck="false" />
+                  <p class="hint">保存 <code>settings.json</code> 与最多 10 份自动留档 / 手动快照。</p>
+                </div>
+                <div class="field">
+                  <label for="syncUser">账号</label>
+                  <input type="text" id="syncUser" placeholder="你的账号" autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="field">
+                  <label for="syncPass">应用密码</label>
+                  <input type="password" id="syncPass" placeholder="应用密码，不是登录密码" autocomplete="new-password" spellcheck="false" />
+                  <p class="hint">凭据只存本机 <code>brf_sync</code>，不进云端快照，也不进默认明文导出。</p>
+                </div>
+              </div>
+
+              <!-- S3 字段组 -->
+              <div class="provider-fields" id="syncFieldsS3" hidden>
+                <div class="field">
+                  <label for="s3Endpoint">Endpoint 地址</label>
+                  <input type="text" id="s3Endpoint" placeholder="https://<account>.r2.cloudflarestorage.com" autocomplete="off" spellcheck="false" />
+                  <p class="hint">兼容 Cloudflare R2、MinIO、RustFS、Backblaze B2、AWS S3、阿里云 OSS、腾讯云 COS。</p>
+                </div>
+                <div class="field">
+                  <label for="s3Region">Region</label>
+                  <input type="text" id="s3Region" placeholder="auto" autocomplete="off" spellcheck="false" />
+                  <p class="hint">R2 通常填 <code>auto</code>，AWS/OSS/COS 填对应区域（如 <code>us-east-1</code>）。</p>
+                </div>
+                <div class="field">
+                  <label for="s3Bucket">Bucket 名称</label>
+                  <input type="text" id="s3Bucket" placeholder="my-backup-bucket" autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="field">
+                  <label for="s3Prefix">对象前缀（目录）</label>
+                  <input type="text" id="s3Prefix" placeholder="bili-recommend-filter" autocomplete="off" spellcheck="false" />
+                  <p class="hint">主文件存于 <code>&lt;prefix&gt;/settings.json</code>，快照存于 <code>&lt;prefix&gt;/backup/</code>。</p>
+                </div>
+                <div class="field">
+                  <label for="s3AccessKey">Access Key ID</label>
+                  <input type="text" id="s3AccessKey" placeholder="AKIA..." autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="field">
+                  <label for="s3SecretKey">Secret Access Key</label>
+                  <input type="password" id="s3SecretKey" placeholder="Secret Access Key" autocomplete="new-password" spellcheck="false" />
+                  <p class="hint">采用标准 AWS SigV4 本地签名，密钥只存本机 <code>brf_sync</code>。</p>
+                </div>
+                <div class="field field--wide">
+                  <label class="check"><input type="checkbox" id="s3PathStyle" checked /> 使用 Path-Style 地址（推荐用于 R2 / MinIO / RustFS / B2）</label>
+                  <p class="hint">若使用阿里云 OSS 或腾讯云 COS，请取消勾选以切换为 Virtual-Hosted-Style（<code>bucket.endpoint</code>）。</p>
+                </div>
+              </div>
+
+              <div class="row">
+                <button class="btn btn-primary" id="btnSyncSave">保存并测试</button>
+                <button class="btn" id="btnSyncNow">立即同步</button>
+                <button class="btn btn-danger" id="btnSyncReset">重置同步基线</button>
+              </div>
+              <div class="sync-status" id="syncStatus">还没开启同步。</div>
+            </div>
+          </div>
+
+          <!-- 卡片 B：云端快照备份 -->
+          <div class="card">
+            <div class="panel-head">
+              <div>
+                <h3>云端快照备份</h3>
+                <p class="hint">每次同步覆盖前会自动留档（保留最近 10 份）；也可随时手动备份完整快照并一键回滚。云端快照绝不含云账号密钥。</p>
+              </div>
+              <div class="row">
+                <button class="btn btn-primary" id="btnCloudBackupNow">立即备份到云端</button>
+                <button class="btn" id="btnCloudBackupRefresh">刷新列表</button>
+              </div>
+            </div>
+            <div id="cloudBackupMsg" class="hint"></div>
+            <div class="backup-list" id="cloudBackupList">
+              <p class="empty">点击「刷新列表」查看当前协议的云端历史快照。</p>
+            </div>
+          </div>
+
+          <!-- 卡片 C：本地导入与导出（全量配置 + 含账号强制加密） -->
+          <div class="card">
+            <div class="panel-head">
+              <div>
+                <h3>本地导入与导出</h3>
+                <p class="hint">
+                  导出包含全部个性化配置（规则、关键词、黑白名单、播放页/主站/搜索页开关、主题与高级参数）。导入加密数据包时需要输入导出时设置的密码。
+                </p>
+              </div>
+            </div>
+
+            <div class="field-stack">
+              <div class="export-options">
+                <label class="check">
+                  <input type="checkbox" id="exportIncludeSync" />
+                  <span>同时导出云同步账号与密钥（WebDAV / S3）</span>
+                </label>
+                <label class="check" id="exportEncryptLabel">
+                  <input type="checkbox" id="exportEncrypt" />
+                  <span>使用密码加密导出包（PBKDF2-SHA256 + AES-256-GCM）</span>
+                </label>
+                <div class="lock-hint" id="exportEncryptLockHint" hidden>
+                  已包含云同步账号信息，为防止密钥泄露，已强制开启密码加密。
+                </div>
+                <div class="pwd-box" id="exportPwdBox" hidden>
+                  <div class="field">
+                    <label for="exportPassword">导出加密密码</label>
+                    <input type="password" id="exportPassword" placeholder="请输入加密密码" autocomplete="new-password" />
+                  </div>
+                  <div class="field">
+                    <label for="exportPasswordConfirm">确认加密密码</label>
+                    <input type="password" id="exportPasswordConfirm" placeholder="再次输入以确认" autocomplete="new-password" />
+                  </div>
+                </div>
+                <div class="export-msg" id="exportMsg"></div>
+              </div>
+
+              <div class="row">
+                <button class="btn btn-primary" id="btnExportFile">导出到文件</button>
+                <button class="btn" id="btnImportFile">从文件导入</button>
+                <input type="file" id="fileInput" accept="application/json,.json" hidden />
+                <button class="btn" id="btnExport">导出到文本框</button>
+                <button class="btn" id="btnImport">从文本框导入</button>
+                <button class="btn btn-danger" id="btnReset">恢复默认设置</button>
+              </div>
+              <textarea id="jsonBox" rows="6" placeholder="点「导出到文本框」把当前配置放到这里，或粘贴明文/加密 JSON 后点「从文本框导入」"></textarea>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. 行为与高级 -->
+        <section class="panel" id="panel-advanced">
+          <div class="card">
+            <div class="panel-head">
+              <div>
+                <h3>行为与高级参数</h3>
+                <p class="hint">这些选项影响性能、风控风险与界面显示，不确定时保持默认即可。</p>
+              </div>
+            </div>
+            <div class="form">
+              <div class="field">
+                <label for="action">命中后的处理</label>
+                <select id="action">
+                  <option value="hide">隐藏（推荐：列表自动上移，不影响页面和播放器）</option>
+                  <option value="remove">彻底删除节点（不推荐：可能触发页面重新渲染）</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="themeSelect">管理页主题</label>
+                <select id="themeSelect">
+                  <option value="auto">跟随系统</option>
+                  <option value="light">浅色（Snow Storm）</option>
+                  <option value="dark">深色（Polar Night）</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="maxRemotePerPage">每页最多额外请求数</label>
+                <input type="number" id="maxRemotePerPage" min="0" max="200" />
+                <p class="hint">调低可显著降低风控风险，代价是部分卡片因无法判定而放行。</p>
+              </div>
+
+              <div class="field">
+                <label for="likeRateMinView">互动率最小播放量样本</label>
+                <input type="number" id="likeRateMinView" min="0" max="1000000" step="100" />
+                <p class="hint">播放量低于此值时，点赞率/投币率等视为不可信，不参与判定。</p>
+              </div>
+
+              <div class="field">
+                <label for="logLimit">命中日志保留条数</label>
+                <input type="number" id="logLimit" min="20" max="2000" step="10" />
+              </div>
+
+              <div class="field field--wide">
+                <div class="checks">
+                  <label class="check"><input type="checkbox" id="remoteEnabled" /> 允许额外请求 B 站接口</label>
+                  <p class="hint">关闭后，需要额外请求的「UP 主投稿频率」及播放页/首页的「标签关键词」均不生效（搜索页自带标签不受影响）。</p>
+                  <label class="check"><input type="checkbox" id="quickButtons" /> 在推荐卡片上显示悬浮快捷按钮</label>
+                  <p class="hint">鼠标移到视频卡片上出现「屏蔽此UP」「标题词+」按钮。</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. 命中日志 -->
+        <section class="panel" id="panel-log">
+          <div class="card">
+            <div class="panel-head">
+              <div>
+                <h3>命中日志</h3>
+                <p class="hint">最近被过滤的视频与命中原因，方便调优规则。</p>
+              </div>
+              <div class="row">
+                <button class="btn" id="btnRefreshLog">刷新</button>
+                <button class="btn btn-danger" id="btnClearLog">清空</button>
+              </div>
+            </div>
+            <div class="stats" id="statsBox"></div>
+            <div class="table-wrap">
+              <table class="log-table">
+                <thead>
+                  <tr><th>时间</th><th>标题</th><th>UP主</th><th>命中原因</th></tr>
+                </thead>
+                <tbody id="logRows"></tbody>
+              </table>
+              <p class="empty" id="logEmpty">还没有命中记录。</p>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 解密密码弹窗（页内遮罩输入，不用明文 prompt） -->
+  <div class="modal-backdrop" id="pwdModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="pwdModalTitle">
+      <h3 id="pwdModalTitle">输入解密密码</h3>
+      <p id="pwdModalDesc">此备份包已加密，请输入导出时设置的密码。</p>
+      <input type="password" id="pwdModalInput" placeholder="输入密码" autocomplete="current-password" />
+      <div class="modal-err" id="pwdModalError"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="pwdModalCancel">取消</button>
+        <button type="button" class="btn btn-primary" id="pwdModalOk">解密并继续</button>
       </div>
     </div>
-    <div class="top-actions">
-      <label class="switch">
-        <input type="checkbox" id="masterEnabled" />
-        <span>总开关</span>
-      </label>
-      <span id="saveState" class="save-state">已保存</span>
-      <button class="btn btn-primary save-btn" id="saveNow" title="把当前所有修改立即写入并生效（Ctrl+S）">
-        保存
-      </button>
-    </div>
-  </header>
-
-  <nav class="tabs" id="tabs">
-    <button class="tab is-active" data-tab="rules">过滤规则</button>
-    <button class="tab" data-tab="keywords">批量关键词</button>
-    <button class="tab" data-tab="lists">白名单 / 黑名单</button>
-    <button class="tab" data-tab="presets">预设规则包</button>
-    <button class="tab" data-tab="video">播放页</button>
-    <button class="tab" data-tab="home">主站</button>
-    <button class="tab" data-tab="advanced">高级</button>
-    <button class="tab" data-tab="sync">同步</button>
-    <button class="tab" data-tab="log">命中日志</button>
-  </nav>
-
-  <main>
-    <!-- 规则 -->
-    <section class="panel is-active" id="panel-rules">
-      <div class="panel-head">
-        <div>
-          <h2>过滤规则</h2>
-          <p class="hint">
-            规则之间是「任一命中即过滤」。所有规则的优先级都低于白名单。数值型规则的阈值单位见下拉框右侧。
-          </p>
-        </div>
-        <button class="btn btn-primary" id="addRule">+ 添加规则</button>
-      </div>
-      <div class="table-wrap">
-        <table class="rules">
-          <thead>
-            <tr>
-              <th class="col-on">启用</th>
-              <th class="col-metric">指标</th>
-              <th class="col-op">条件</th>
-              <th class="col-value">阈值 / 关键词</th>
-              <th class="col-note">备注</th>
-              <th class="col-del"></th>
-            </tr>
-          </thead>
-          <tbody id="ruleRows"></tbody>
-        </table>
-        <p class="empty" id="rulesEmpty">还没有任何规则。点右上角「添加规则」，或去「预设规则包」一键导入一套。</p>
-      </div>
-      <div class="footer-note">
-        <strong>提示：</strong>互动率（点赞率/投币率等）在播放量低于「高级 → 互动率最小样本」时视为不可信，不参与判定，
-        避免把刚发布的小播放量视频误判成低质。
-      </div>
-    </section>
-
-    <!-- 批量关键词 -->
-    <section class="panel" id="panel-keywords">
-      <div class="panel-head">
-        <div>
-          <h2>批量关键词</h2>
-          <p class="hint">一行一个词，也可以用逗号、顿号、分号分隔。粘贴一大段进去会自动切分去重。不区分大小写。</p>
-        </div>
-      </div>
-
-      <div class="kw-grid">
-        <div class="kw-card">
-          <h3>标题关键词</h3>
-          <p class="hint">标题里出现任意一个词 → 过滤</p>
-          <textarea id="kwTitle" rows="8" placeholder="AI批量&#10;日更&#10;一键生成"></textarea>
-          <div class="kw-preview" id="kwTitlePreview"></div>
-          <div class="kw-foot"><span id="kwTitleCount">0 个词</span></div>
-        </div>
-        <div class="kw-card">
-          <h3>UP主名关键词</h3>
-          <p class="hint">UP 主昵称里出现任意一个词 → 过滤</p>
-          <textarea id="kwUp" rows="8" placeholder="搬运&#10;合集"></textarea>
-          <div class="kw-preview" id="kwUpPreview"></div>
-          <div class="kw-foot"><span id="kwUpCount">0 个词</span></div>
-        </div>
-        <div class="kw-card">
-          <h3>标签关键词 <span class="badge-remote">需额外请求</span></h3>
-          <p class="hint">视频标签里出现任意一个词 → 过滤（每条视频一次请求，有缓存）</p>
-          <textarea id="kwTag" rows="8" placeholder="AI生成&#10;纯AI"></textarea>
-          <div class="kw-preview" id="kwTagPreview"></div>
-          <div class="kw-foot"><span id="kwTagCount">0 个词</span></div>
-        </div>
-      </div>
-      <div class="footer-note">
-        这三组词分别对应规则表里的一条「包含任意」规则。在规则表里也能改，两边是同一份数据。
-      </div>
-    </section>
-
-    <!-- 白名单 / 黑名单 -->
-    <section class="panel" id="panel-lists">
-      <div class="panel-head">
-        <div>
-          <h2>白名单 / 黑名单</h2>
-          <p class="hint">白名单优先级最高：命中的视频永远不会被过滤。黑名单 UP 优先级仅次于白名单，一键屏蔽就存在这里。</p>
-        </div>
-      </div>
-
-      <div class="lists">
-        <div class="list-card">
-          <h3>白名单 · UP 主 mid</h3>
-          <p class="hint">一行一个数字 mid，最精确</p>
-          <textarea id="wlMids" rows="5" placeholder="12345678"></textarea>
-        </div>
-        <div class="list-card">
-          <h3>白名单 · UP 主名</h3>
-          <p class="hint">一行一个名字片段</p>
-          <textarea id="wlNames" rows="5" placeholder="影视飓风"></textarea>
-        </div>
-        <div class="list-card">
-          <h3>白名单 · 标题词</h3>
-          <p class="hint">标题含这些词就放行</p>
-          <textarea id="wlTitles" rows="5"></textarea>
-        </div>
-        <div class="list-card">
-          <h3>白名单 · 标签词</h3>
-          <p class="hint">标签含这些词就放行</p>
-          <textarea id="wlTags" rows="5"></textarea>
-        </div>
-        <div class="list-card list-card--wide">
-          <h3>黑名单 · 已屏蔽的 UP</h3>
-          <p class="hint">在播放页卡片上点「屏蔽此UP」会加到这两个列表。mid 一行一个，名字一行一个。</p>
-          <div class="two-col">
-            <textarea id="blMids" rows="6" placeholder="mid，一行一个"></textarea>
-            <textarea id="blNames" rows="6" placeholder="名字，一行一个"></textarea>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 预设 -->
-    <section class="panel" id="panel-presets">
-      <div class="panel-head">
-        <div>
-          <h2>预设规则包</h2>
-          <p class="hint">点「导入」会把预设展开成普通规则追加进规则表，之后可以随意改、随意删。重复的规则不会重复导入。</p>
-        </div>
-      </div>
-      <div class="preset-grid" id="presetGrid"></div>
-    </section>
-
-    <!-- 播放页 -->
-    <section class="panel" id="panel-video">
-      <div class="panel-head">
-        <div>
-          <h2>播放页</h2>
-          <p class="hint">
-            这里有两件事不在「过滤规则」表里。一是你此刻正在看的这位 UP：他的其它稿件一律放行，哪怕命中了任何规则——
-            这是身份级豁免，不是一条规则。二是右侧偶尔插在第一个位置的运营推广卡（指向 /toy/、/blackboard/ 这类站内活动页）和右侧底部的广告横幅：
-            它们没有 bvid，也没有播放量、时长、UP 这些字段，规则引擎判定不了，只能按推广信号整卡隐藏。
-          </p>
-        </div>
-      </div>
-
-      <div class="form">
-        <div class="field">
-          <label class="check"><input type="checkbox" id="videoExemptUp" /> 不过滤当前视频 UP 的其他投稿</label>
-          <p class="hint">
-            默认开。右侧推荐里出现正在看的这位 UP 的其它稿件时直接放行：哪怕命中了「已屏蔽的 UP」、标题关键词、播放量、时长、互动率或 UP 投稿频率里的任何一条，
-            也不拦它，更不会为它发远程请求。只按 UP 身份（mid）识别；首页不适用，拿不到当前 UP 是谁时照常过滤。
-          </p>
-        </div>
-        <div class="field">
-          <label class="check"><input type="checkbox" id="videoHidePromo" /> 隐藏右侧的运营推广卡与广告横幅</label>
-          <p class="hint">
-            默认开。判据：链接指向活动页、带 specialRecommend 运营推荐位、带 cm.bilibili.com 推广打点，
-            或者容器带 ad-report / ad-floor / advert 广告位标记。指向普通视频、番剧、直播、课程、漫画的卡片一律不碰，
-            避免把用户想看的番剧或直播当成广告藏掉。关掉开关后刷新页面即可恢复。
-          </p>
-        </div>
-      </div>
-    </section>
-
-    <!-- 主站 -->
-    <section class="panel" id="panel-home">
-      <div class="panel-head">
-        <div>
-          <h2>主站</h2>
-          <p class="hint">
-            除了视频播放页，也可以管一管 www.bilibili.com 首页的推荐流。首页的普通视频卡片同样走上面的规则表；
-            番剧、影视、课程、直播、广告这些卡片没有 bvid，也拿不到时长/播放量，走不了规则引擎，只能在下面按类别整类隐藏。
-          </p>
-        </div>
-      </div>
-
-      <div class="form">
-        <div class="field">
-          <label class="check"><input type="checkbox" id="homeEnabled" /> 在首页也过滤推荐</label>
-          <p class="hint">默认开。关掉后首页完全不管，规则表仍然作用在播放页。</p>
-        </div>
-
-        <div class="field">
-          <label class="check"><input type="checkbox" id="homeRemote" /> 首页也使用需要额外请求的指标</label>
-          <p class="hint">
-            默认关。标签关键词和 UP 主投稿频率要逐条请求 B 站接口，而首页会无限滚动、卡片数量没有上限。
-            开启后也只对滚到视口附近的卡片发请求，并受「高级 → 每页最多额外请求数」限制。
-          </p>
-        </div>
-
-        <div class="field field--wide">
-          <label>按类别隐藏（勾上 = 首页不显示该类卡片）</label>
-          <p class="hint">这些卡片没有 bvid 和元数据，不参与规则判定，也不能按播放量/时长过滤。</p>
-          <div class="checks" id="homeCategories"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 高级 -->
-    <section class="panel" id="panel-advanced">
-      <div class="panel-head">
-        <div>
-          <h2>高级</h2>
-          <p class="hint">这些开关影响性能与风控风险，不确定就保持默认。</p>
-        </div>
-      </div>
-
-      <div class="form">
-        <div class="field">
-          <label>命中后的处理</label>
-          <select id="action">
-            <option value="hide">隐藏（推荐：列表自动上移，不影响页面和播放器）</option>
-            <option value="remove">彻底删除节点（不推荐：可能触发页面重新渲染）</option>
-          </select>
-        </div>
-
-        <div class="field">
-          <label class="check"><input type="checkbox" id="remoteEnabled" /> 允许额外请求 B 站接口</label>
-          <p class="hint">关闭后「标签关键词」和「UP主投稿频率」规则完全不生效，只用接口自带字段判定，零额外请求。</p>
-        </div>
-
-        <div class="field">
-          <label>每页最多额外请求数</label>
-          <input type="number" id="maxRemotePerPage" min="0" max="200" />
-          <p class="hint">一个播放页右侧约 40 条推荐，标签需要逐条请求，UP 频率按 UP 去重。调低可以显著降低风控风险，代价是部分卡片判定为「未知」而放行。</p>
-        </div>
-
-        <div class="field">
-          <label>互动率最小播放量样本</label>
-          <input type="number" id="likeRateMinView" min="0" max="1000000" step="100" />
-          <p class="hint">播放量低于此值时，点赞率/投币率等视为不可信，不参与判定。</p>
-        </div>
-
-        <div class="field">
-          <label class="check"><input type="checkbox" id="quickButtons" /> 在推荐卡片上显示快捷按钮</label>
-          <p class="hint">鼠标移到卡片上出现「屏蔽此UP」「标题词+」。</p>
-        </div>
-
-        <div class="field">
-          <label>命中日志保留条数</label>
-          <input type="number" id="logLimit" min="20" max="2000" step="10" />
-        </div>
-
-        <div class="field field--wide">
-          <label>配置备份 / 迁移</label>
-          <p class="hint">
-            导出会把规则、批量关键词、白名单、黑名单和高级设置一起存成一个 JSON 文件，方便备份或换电脑时迁移。
-            导入会<strong>覆盖</strong>当前全部配置，导入前会再确认一次。
-          </p>
-          <div class="row">
-            <button class="btn btn-primary" id="btnExportFile">导出到文件</button>
-            <button class="btn" id="btnImportFile">从文件导入</button>
-            <input type="file" id="fileInput" accept="application/json,.json" hidden />
-            <button class="btn" id="btnExport">导出到文本框</button>
-            <button class="btn" id="btnImport">从文本框导入</button>
-            <button class="btn btn-danger" id="btnReset">恢复默认设置</button>
-          </div>
-          <textarea id="jsonBox" rows="6" placeholder="点「导出到文本框」把当前配置放到这里，或粘贴一份配置后点「从文本框导入」"></textarea>
-        </div>
-      </div>
-    </section>
-
-    <!-- 同步 -->
-    <section class="panel" id="panel-sync">
-      <div class="panel-head">
-        <div>
-          <h2>WebDAV 同步</h2>
-          <p class="hint">
-            把「过滤规则、批量关键词、白名单 / 黑名单」同步到自己的 WebDAV（坚果云、Nextcloud 等）。
-            播放页 / 主站的显示偏好、远程开关、命中日志都留在本机，不同步。
-            多台机器的改动会自动合并：两边各自加的规则和关键词都会保留，删掉的也会同步删除（删除记录保留 30 天）。
-            同类型的关键词规则（例如两条「标题关键词」）会合并成一条，词表取并集。
-          </p>
-        </div>
-      </div>
-
-      <div class="form">
-        <div class="field">
-          <label class="check"><input type="checkbox" id="syncEnabled" /> 开启同步</label>
-          <p class="hint">开启后，浏览器每次启动会拉取一次云端并合并；本机改的规则不会立刻上传，想马上同步就点下面的「立即同步」（或者重新点一次「保存并测试」）。</p>
-        </div>
-
-        <div class="field">
-          <label for="syncUrl">服务器地址</label>
-          <input type="text" id="syncUrl" placeholder="https://dav.jianguoyun.com/dav/" autocomplete="off" spellcheck="false" />
-          <p class="hint">填到 WebDAV 根目录为止，带不带结尾斜杠都行。</p>
-        </div>
-
-        <div class="field">
-          <label for="syncUser">账号</label>
-          <input type="text" id="syncUser" placeholder="你的账号" autocomplete="off" spellcheck="false" />
-        </div>
-
-        <div class="field">
-          <label for="syncPass">应用密码</label>
-          <input type="password" id="syncPass" placeholder="应用密码，不是登录密码" autocomplete="new-password" spellcheck="false" />
-          <p class="hint">
-            坚果云要用「应用密码」（账户信息 → 安全选项 → 添加应用密码），登录密码在 WebDAV 上不可用。
-            凭据只存在本机 <code>chrome.storage.local</code>，不进同步文件，也不会被打进「导出配置」。
-          </p>
-        </div>
-
-        <div class="field">
-          <label for="syncDir">远端目录</label>
-          <input type="text" id="syncDir" placeholder="bili-recommend-filter" autocomplete="off" spellcheck="false" />
-          <p class="hint">会在服务器根目录下建这个文件夹，里面是 <code>settings.json</code> 和最多 10 份历史备份。</p>
-        </div>
-
-        <div class="field field--wide">
-          <div class="row">
-            <button class="btn btn-primary" id="btnSyncSave">保存并测试</button>
-            <button class="btn" id="btnSyncNow">立即同步</button>
-            <button class="btn btn-danger" id="btnSyncReset">重置同步基线</button>
-          </div>
-          <p class="hint">
-            「保存并测试」会顺带申请访问该服务器的权限（浏览器会弹一次确认），并立刻同步一次。
-            「重置同步基线」只清掉本机的合并基线，下一次同步会把云端和本机重新并一次，不会删数据。
-          </p>
-        </div>
-
-        <div class="field field--wide">
-          <label>同步状态</label>
-          <div class="sync-status" id="syncStatus">还没开启同步。</div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 日志 -->
-    <section class="panel" id="panel-log">
-      <div class="panel-head">
-        <div>
-          <h2>命中日志</h2>
-          <p class="hint">最近被过滤的视频与命中原因。调规则时主要看这里，避免盲调。</p>
-        </div>
-        <div class="row">
-          <button class="btn" id="btnRefreshLog">刷新</button>
-          <button class="btn btn-danger" id="btnClearLog">清空</button>
-        </div>
-      </div>
-      <div class="stats" id="statsBox"></div>
-      <div class="table-wrap">
-        <table class="log-table">
-          <thead>
-            <tr><th>时间</th><th>标题</th><th>UP主</th><th>命中原因</th></tr>
-          </thead>
-          <tbody id="logRows"></tbody>
-        </table>
-        <p class="empty" id="logEmpty">还没有命中记录。</p>
-      </div>
-    </section>
-  </main>
+  </div>
 
   <script type="module" src="options.js"></script>
 </body>

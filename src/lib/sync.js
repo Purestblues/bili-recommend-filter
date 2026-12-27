@@ -16,7 +16,6 @@ export const TOMBSTONE_TTL = 30 * 24 * 3600 * 1000;
 
 /**
  * 参与同步的名单。key 是同步载荷里的字段名，path 是在 settings 里的位置。
- * 只同步「判定依据」，不碰 UI 偏好、主站类别开关、远程开关、命中日志。
  */
 export const LISTS = [
   { key: "blockedUps.mids", path: ["blockedUps", "mids"] },
@@ -27,12 +26,53 @@ export const LISTS = [
   { key: "whitelist.tagKeywords", path: ["whitelist", "tagKeywords"] },
 ];
 
+/**
+ * 可选同步的个性化偏好（仅在 syncPrefs=true 时参与同步与合并）。
+ * 覆盖规则与名单之外的全部设置，各字段独立带时间戳 u 做 LWW 合并。
+ */
+export const PREF_PATHS = [
+  { key: "action", path: ["action"] },
+  { key: "remoteEnabled", path: ["remoteEnabled"] },
+  { key: "maxRemotePerPage", path: ["maxRemotePerPage"] },
+  { key: "likeRateMinView", path: ["likeRateMinView"] },
+  { key: "quickButtons", path: ["quickButtons"] },
+  { key: "logLimit", path: ["logLimit"] },
+  { key: "theme", path: ["theme"] },
+  { key: "video.hidePromo", path: ["video", "hidePromo"] },
+  { key: "video.exemptCurrentUp", path: ["video", "exemptCurrentUp"] },
+  { key: "home.enabled", path: ["home", "enabled"] },
+  { key: "home.remote", path: ["home", "remote"] },
+  { key: "home.hide", path: ["home", "hide"] },
+  { key: "search.enabled", path: ["search", "enabled"] },
+  { key: "search.hidePromo", path: ["search", "hidePromo"] },
+  { key: "search.remote", path: ["search", "remote"] },
+];
+
+function getAtPath(obj, path) {
+  let cur = obj;
+  for (const seg of path) {
+    if (cur == null || typeof cur !== "object") return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+}
+
+function setAtPath(obj, path, value) {
+  if (path.length === 1) {
+    obj[path[0]] = value;
+    return;
+  }
+  const [head, ...rest] = path;
+  obj[head] = obj[head] && typeof obj[head] === "object" ? { ...obj[head] } : {};
+  setAtPath(obj[head], rest, value);
+}
+
 const KW_PREFIX = "kw|";
 const ID_PREFIX = "id|";
 
 /** 空载荷 */
 export function emptyPayload() {
-  return { schema: SCHEMA, rev: 0, savedAt: 0, device: "", rules: {}, lists: {} };
+  return { schema: SCHEMA, rev: 0, savedAt: 0, device: "", rules: {}, lists: {}, prefs: {} };
 }
 
 /** 这条规则是不是「关键词类」（按词表合并，而不是按规则 id） */
@@ -103,8 +143,9 @@ function listMap(payload, key) {
  * @param {object|null} prev 上一次同步后的载荷（没有就给 null）
  * @param {object} settings 当前本地设置
  * @param {number} now 时间戳
+ * @param {{syncPrefs?: boolean}} [opts]
  */
-export function reconcilePayload(prev, settings, now = Date.now()) {
+export function reconcilePayload(prev, settings, now = Date.now(), { syncPrefs = false } = {}) {
   const base = prev && prev.rules ? clone(prev) : emptyPayload();
   const next = {
     schema: SCHEMA,
@@ -113,6 +154,7 @@ export function reconcilePayload(prev, settings, now = Date.now()) {
     device: base.device || "",
     rules: base.rules || {},
     lists: base.lists || {},
+    prefs: base.prefs && typeof base.prefs === "object" ? base.prefs : {},
   };
 
   // ---------------- 规则
@@ -198,6 +240,18 @@ export function reconcilePayload(prev, settings, now = Date.now()) {
     }
   }
 
+  // ---------------- 可选：页面与高级偏好
+  if (syncPrefs) {
+    for (const { key, path } of PREF_PATHS) {
+      const val = getAtPath(settings, path);
+      if (val === undefined) continue;
+      const cloned = clone(val);
+      const prevRec = next.prefs[key];
+      if (prevRec && sameJson(prevRec.v, cloned)) continue;
+      next.prefs[key] = { u: now, v: cloned };
+    }
+  }
+
   return next;
 }
 
@@ -254,6 +308,7 @@ export function mergePayloads(cloud, local, now = Date.now()) {
     device: b.device || a.device || "",
     rules: {},
     lists: {},
+    prefs: {},
   };
 
   for (const key of new Set([...Object.keys(a.rules || {}), ...Object.keys(b.rules || {})])) {
@@ -272,6 +327,16 @@ export function mergePayloads(cloud, local, now = Date.now()) {
       else dst[v] = clone(y.u > x.u ? y : x);
     }
     out.lists[key] = dst;
+  }
+
+  const pa = a.prefs && typeof a.prefs === "object" ? a.prefs : {};
+  const pb = b.prefs && typeof b.prefs === "object" ? b.prefs : {};
+  for (const key of new Set([...Object.keys(pa), ...Object.keys(pb)])) {
+    const x = pa[key];
+    const y = pb[key];
+    if (!x) out.prefs[key] = clone(y);
+    else if (!y) out.prefs[key] = clone(x);
+    else out.prefs[key] = clone((y.u || 0) > (x.u || 0) ? y : x);
   }
 
   return gcTombstones(out, now);
@@ -297,11 +362,12 @@ export function gcTombstones(payload, now = Date.now()) {
 }
 
 /**
- * 载荷 → 设置。只覆盖「参与同步」的字段，其余（UI 偏好、主站开关、远程预算）原样保留。
+ * 载荷 → 设置。默认只覆盖「规则与名单」，传 syncPrefs=true 时一并应用偏好字段。
  * @param {object} payload
  * @param {object} base 当前设置（用来保住不同步的字段）
+ * @param {{syncPrefs?: boolean}} [opts]
  */
-export function payloadToSettings(payload, base) {
+export function payloadToSettings(payload, base, { syncPrefs = false } = {}) {
   const out = { ...(base || {}) };
   const rules = [];
   const kwKeys = [];
@@ -353,6 +419,13 @@ export function payloadToSettings(payload, base) {
     if (!out[path[0]] || typeof out[path[0]] !== "object") out[path[0]] = {};
     out[path[0]] = { ...out[path[0]], [path[1]]: values };
   }
+  if (syncPrefs && payload.prefs && typeof payload.prefs === "object") {
+    for (const { key, path } of PREF_PATHS) {
+      const rec = payload.prefs[key];
+      if (!rec || rec.v === undefined) continue;
+      setAtPath(out, path, clone(rec.v));
+    }
+  }
   return out;
 }
 
@@ -360,7 +433,7 @@ export function payloadToSettings(payload, base) {
  * 载荷对应的「同步字段视图」，用来判断本地有没有真变化。
  * 不含时间戳，纯内容；同样内容 → 同样的字符串。
  */
-export function payloadView(payload) {
+export function payloadView(payload, { syncPrefs = false } = {}) {
   const p = payload || emptyPayload();
   const rules = [];
   for (const key of Object.keys(p.rules || {}).sort()) {
@@ -384,6 +457,14 @@ export function payloadView(payload) {
       .filter(([, r]) => !r.d)
       .map(([v]) => v)
       .sort();
+  }
+  if (syncPrefs) {
+    const prefs = {};
+    const src = p.prefs && typeof p.prefs === "object" ? p.prefs : {};
+    for (const { key } of PREF_PATHS) {
+      if (src[key] && src[key].v !== undefined) prefs[key] = src[key].v;
+    }
+    return JSON.stringify({ rules, lists, prefs });
   }
   return JSON.stringify({ rules, lists });
 }

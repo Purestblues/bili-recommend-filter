@@ -190,6 +190,55 @@ check("首页命中列表有内容", homeView.hits.length === 2, JSON.stringify(
 check("首页命中标题是视频链接", (homeView.hits[0]?.href || "").includes("BV1home000001"), String(homeView.hits[0]?.href));
 check("首页状态行显示类别隐藏数", /类别隐藏 3/.test(homeView.line), homeView.line);
 
+console.log("\n== 5. 搜索页也要显示统计、推广数与命中 ==");
+const MOCK_SEARCH = `(() => {
+  const FAKE_TAB = { id: 4444, url: 'https://search.bilibili.com/all?keyword=python' };
+  const SEARCH_STATE = {
+    pageBvid: '', scanned: 42, filtered: 5, remoteUsed: 0, hasRelated: true,
+    isHome: false, isSearch: true, promoHidden: 2,
+    hits: [
+      { bvid: 'BV1srch000001', title: '搜索被过滤的一条', reason: '标签关键词命中「广告向」' },
+      { bvid: 'BV1srch000002', title: '搜索被过滤的第二条', reason: '时长 18秒 <60秒' }
+    ]
+  };
+  const patch = () => {
+    try {
+      const q = (qq, cb) => { const r = [FAKE_TAB]; if (typeof cb === 'function') { cb(r); return; } return Promise.resolve(r); };
+      const sm = (id, msg, cb) => { const r = SEARCH_STATE; if (typeof cb === 'function') { cb(r); return; } return Promise.resolve(r); };
+      Object.defineProperty(chrome.tabs, 'query', { value: q, configurable: true, writable: true });
+      Object.defineProperty(chrome.tabs, 'sendMessage', { value: sm, configurable: true, writable: true });
+      return true;
+    } catch (e) { return String(e); }
+  };
+  window.__mockOk = patch();
+})()`;
+
+const srch = await newPage(`chrome-extension://${extId}/src/popup/popup.html`, { injectBefore: MOCK_SEARCH });
+await sleep(2500);
+const srchView = await evaluate(
+  cdp,
+  srch.sid,
+  `(() => ({
+    line: document.querySelector('#stateLine')?.textContent || '',
+    warn: document.querySelector('#stateLine')?.classList.contains('warn') || false,
+    scanned: document.querySelector('#mScanned')?.textContent,
+    filtered: document.querySelector('#mFiltered')?.textContent,
+    remote: document.querySelector('#mRemote')?.textContent,
+    hits: [...document.querySelectorAll('#hitList li')].map(li => ({
+      text: (li.firstElementChild?.textContent || '').slice(0, 20),
+      href: li.querySelector('a.t')?.getAttribute('href') || null,
+    })),
+  }))()`,
+);
+console.log(`      状态行: ${srchView.line}`);
+console.log(`      指标: 推荐=${srchView.scanned} 过滤=${srchView.filtered} 请求=${srchView.remote}`);
+check("搜索页不再提示「不会生效」", !/不会生效/.test(srchView.line), srchView.line);
+check("搜索页状态行不是警告态", srchView.warn === false, String(srchView.warn));
+check("搜索页指标不再是破折号", srchView.scanned === "42" && srchView.filtered === "5", JSON.stringify(srchView));
+check("搜索页状态行显示推广/广告隐藏数", /隐藏 2 个推广/.test(srchView.line), srchView.line);
+check("搜索页命中列表有内容", srchView.hits.length === 2, JSON.stringify(srchView.hits));
+check("搜索页命中标题是视频链接", (srchView.hits[0]?.href || "").includes("BV1srch000001"), String(srchView.hits[0]?.href));
+
 console.log(`\n${fail === 0 ? "全部通过" : `${fail} 项失败`}  (${pass} passed, ${fail} failed)`);
 cdp.close();
 proc.kill("SIGKILL");

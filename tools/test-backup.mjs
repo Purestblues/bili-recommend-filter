@@ -75,6 +75,10 @@ const SEED = {
   blockedUps: { mids: ["999001"], names: ["黑名单UP测试"] },
   whitelist: { upMids: [], upNames: ["白名单UP测试"], titleKeywords: [], tagKeywords: [] },
   quickButtons: false,
+  theme: "dark",
+  video: { hidePromo: false, exemptCurrentUp: false },
+  home: { enabled: true, remote: true, hide: { bangumi: false, movie: false, manga: false, course: false, live: true, esports: false, ad: false, promo: false } },
+  search: { enabled: false, hidePromo: false, remote: true },
   logLimit: 321,
 };
 await evaluate(cdp, sid, `chrome.storage.local.set({brf_settings: ${JSON.stringify(SEED)}})`);
@@ -187,6 +191,222 @@ await evaluate(cdp, sid, `document.querySelector('#btnExport').click()`);
 await sleep(300);
 const boxText = await evaluate(cdp, sid, `document.querySelector('#jsonBox').value`);
 check("文本框里有 JSON", typeof boxText === "string" && boxText.includes("bili-recommend-filter"), String(boxText).slice(0, 40));
+
+console.log("\n== 5. 全量个性化配置均被导出与恢复 ==");
+const fullPrefs = await evaluate(
+  cdp,
+  sid,
+  `(async () => {
+    const s = (await chrome.storage.local.get('brf_settings')).brf_settings;
+    return {
+      theme: s.theme,
+      quickButtons: s.quickButtons,
+      videoHidePromo: s.video?.hidePromo,
+      homeLive: s.home?.hide?.live,
+      searchEnabled: s.search?.enabled,
+      searchRemote: s.search?.remote,
+    };
+  })()`,
+);
+check(
+  "全部个性化配置（主题/快捷按钮/播放页/主站/搜索页）完整恢复",
+  fullPrefs.theme === "dark" &&
+    fullPrefs.quickButtons === false &&
+    fullPrefs.videoHidePromo === false &&
+    fullPrefs.homeLive === true &&
+    fullPrefs.searchEnabled === false &&
+    fullPrefs.searchRemote === true,
+  JSON.stringify(fullPrefs),
+);
+
+console.log("\n== 6. 包含云同步账号时强制密码加密导出与解密导入 ==");
+await evaluate(
+  cdp,
+  sid,
+  `(async () => {
+    await chrome.runtime.sendMessage({
+      type: 'SYNC_SAVE',
+      enabled: true,
+      provider: 's3',
+      syncPrefs: true,
+      url: 'https://dav.bk.invalid/',
+      user: 'bk-user',
+      pass: 'DAV_SECRET_111',
+      dir: 'bk-dir',
+      s3: {
+        endpoint: 'https://r2.bk.invalid',
+        region: 'auto',
+        bucket: 'bk-bucket',
+        prefix: 'bk-prefix',
+        accessKeyId: 'BK_AK',
+        secretAccessKey: 'S3_SECRET_222',
+        pathStyle: true,
+      },
+    });
+  })()`,
+);
+await sleep(300);
+
+// 切到云同步与备份页
+await evaluate(cdp, sid, `document.querySelector('[data-tab="sync"]').click()`);
+await sleep(200);
+
+// 勾选「包含云同步账号」→ 应强制勾选并锁定加密
+await evaluate(
+  cdp,
+  sid,
+  `(() => {
+    const inc = document.querySelector('#exportIncludeSync');
+    inc.checked = true;
+    inc.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`,
+);
+await sleep(150);
+const lockState = await evaluate(
+  cdp,
+  sid,
+  `({
+    encChecked: document.querySelector('#exportEncrypt').checked,
+    encDisabled: document.querySelector('#exportEncrypt').disabled,
+    pwdHidden: document.querySelector('#exportPwdBox').hidden,
+  })`,
+);
+check(
+  "勾选包含账号后强制开启并锁定加密选项",
+  lockState.encChecked === true && lockState.encDisabled === true && lockState.pwdHidden === false,
+  JSON.stringify(lockState),
+);
+
+// 重新挂上导出下载拦截（第 2 步 reload 后原拦截已被清掉）
+await evaluate(
+  cdp,
+  sid,
+  `(() => {
+    window.__brfDl = null;
+    const origCreate = URL.createObjectURL;
+    URL.createObjectURL = function (blob) {
+      window.__brfDl = { blob, name: null };
+      return origCreate.call(URL, blob);
+    };
+    const origClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function () {
+      if (window.__brfDl) window.__brfDl.name = this.download;
+      return origClick.call(this);
+    };
+    return true;
+  })()`,
+);
+
+// 不填密码时应拒绝导出
+await evaluate(cdp, sid, `window.__brfDl = null; document.querySelector('#btnExportFile').click()`);
+await sleep(300);
+const blockedNoPwd = await evaluate(
+  cdp,
+  sid,
+  `({ dl: window.__brfDl, msg: document.querySelector('#exportMsg').textContent })`,
+);
+check("未设置密码时阻止导出含账号数据包", blockedNoPwd.dl === null && /密码/.test(blockedNoPwd.msg), JSON.stringify(blockedNoPwd));
+
+// 设置密码并导出加密包
+await evaluate(
+  cdp,
+  sid,
+  `(() => {
+    document.querySelector('#exportPassword').value = 'MyBackupPwd!88';
+    document.querySelector('#exportPasswordConfirm').value = 'MyBackupPwd!88';
+    window.__brfDl = null;
+    document.querySelector('#btnExportFile').click();
+  })()`,
+);
+await sleep(2200);
+const encDl = await evaluate(
+  cdp,
+  sid,
+  `(async () => window.__brfDl ? { name: window.__brfDl.name, text: await window.__brfDl.blob.text() } : null)()`,
+);
+check("加密导出生成 .encrypted.json 文件", !!encDl && /\.encrypted\.json$/.test(encDl.name || ""), JSON.stringify(encDl?.name));
+check("加密导出包内绝无明文密钥", !!encDl && !encDl.text.includes("DAV_SECRET_111") && !encDl.text.includes("S3_SECRET_222"));
+
+const encFile = path.join(downloads, encDl.name);
+fs.writeFileSync(encFile, encDl.text, "utf8");
+
+// 清空本地设置与云同步账号
+await evaluate(
+  cdp,
+  sid,
+  `(async () => {
+    await chrome.storage.local.set({
+      brf_settings: { version: 1, enabled: true, action: 'hide', rules: [], theme: 'light', blockedUps: { mids: [], names: [] }, whitelist: { upMids: [], upNames: [], titleKeywords: [], tagKeywords: [] } },
+      brf_sync: { enabled: false, provider: 'webdav', url: '', user: '', pass: '', s3: {} },
+    });
+  })()`,
+);
+await sleep(200);
+
+// 导入加密文件 → 触发页内密码弹窗
+await cdp.send("DOM.setFileInputFiles", { files: [encFile.replace(/\\/g, "/")], nodeId }, sid);
+await sleep(400);
+const modalOpen = await evaluate(cdp, sid, `document.querySelector('#pwdModal').hidden === false`);
+check("导入加密包弹出页内密码输入框", modalOpen === true);
+
+// 先输入错误密码 → 拒绝并提示重试，本地配置仍为空
+await evaluate(
+  cdp,
+  sid,
+  `(() => {
+    document.querySelector('#pwdModalInput').value = 'WrongPwd!';
+    document.querySelector('#pwdModalOk').click();
+  })()`,
+);
+await sleep(900);
+const afterWrong = await evaluate(
+  cdp,
+  sid,
+  `(async () => ({
+    modalStillOpen: document.querySelector('#pwdModal').hidden === false,
+    err: document.querySelector('#pwdModalError').textContent,
+    rules: (await chrome.storage.local.get('brf_settings')).brf_settings.rules.length,
+  }))()`,
+);
+check(
+  "错误密码被拦截且保持弹窗可重试、不破坏配置",
+  afterWrong.modalStillOpen === true && /密码|损坏/.test(afterWrong.err) && afterWrong.rules === 0,
+  JSON.stringify(afterWrong),
+);
+
+// 再输入正确密码 → 完整恢复配置与云同步账号
+await evaluate(
+  cdp,
+  sid,
+  `(() => {
+    document.querySelector('#pwdModalInput').value = 'MyBackupPwd!88';
+    document.querySelector('#pwdModalOk').click();
+  })()`,
+);
+await sleep(1600);
+const afterRight = await evaluate(
+  cdp,
+  sid,
+  `(async () => {
+    const g = await chrome.storage.local.get(['brf_settings', 'brf_sync']);
+    return {
+      rules: g.brf_settings.rules.length,
+      theme: g.brf_settings.theme,
+      provider: g.brf_sync?.provider,
+      davPass: g.brf_sync?.pass,
+      s3Secret: g.brf_sync?.s3?.secretAccessKey,
+    };
+  })()`,
+);
+check(
+  "正确密码解密并完整恢复全部配置与 WebDAV/S3 账号",
+  afterRight.rules === 2 &&
+    afterRight.theme === "dark" &&
+    afterRight.provider === "s3" &&
+    afterRight.davPass === "DAV_SECRET_111" &&
+    afterRight.s3Secret === "S3_SECRET_222",
+  JSON.stringify(afterRight),
+);
 
 console.log(`\n${fail === 0 ? "全部通过" : `${fail} 项失败`}  (${pass} passed, ${fail} failed)`);
 cdp.close();

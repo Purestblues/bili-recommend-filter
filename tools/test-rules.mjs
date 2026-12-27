@@ -4,6 +4,8 @@
 import fs from "node:fs";
 import {
   itemFromRelated,
+  cleanSearchTitle,
+  parseDurationOrNull,
   parseCount,
   parseDuration,
   computeRates,
@@ -574,6 +576,74 @@ section("17. prepareContext 预编译与大词表性能");
   for (let i = 0; i < 40; i++) evaluate(cases[0], prep);
   const dt = performance.now() - t0;
   check(`5000 词条预编译后 40 次判定耗时合理 (${dt.toFixed(1)}ms)`, dt < 50, `${dt.toFixed(1)}ms`);
+}
+
+// ---------------------------------------------------------------------------
+section("18. 搜索页数据解析、本地标签直判与默认设置");
+{
+  const rawSearch = {
+    type: "video",
+    aid: 113006243481679,
+    bvid: "BV1rpWjevEip",
+    author: "Python官方课程",
+    mid: 3546597933714079,
+    typename: "计算机技术",
+    arcurl: "http://www.bilibili.com/video/av113006243481679",
+    title: '【全748集】<em class="keyword">Python</em> &amp; AI &lt;2026&gt; &quot;教程&quot; &#39;完整&#39;',
+    play: 22670199,
+    like: 626359,
+    favorites: 954505,
+    review: 381082,
+    pubdate: 1724338758,
+    duration: "2398:14",
+    tag: "程序员,Python教程，数据分析,IT",
+  };
+  const sItem = itemFromRelated(rawSearch);
+  check(
+    "搜索标题去除 <em> 并解码常见实体",
+    sItem.title === '【全748集】Python & AI <2026> "教程" \'完整\'',
+    JSON.stringify(sItem.title),
+  );
+  check("普通 related 标题不含 <em> 时保留字面实体", cleanSearchTitle("A &lt; B &amp; C", false) === "A &lt; B &amp; C");
+  check("搜索时长 '2398:14' 正确解析为秒", sItem.duration === 2398 * 60 + 14, String(sItem.duration));
+  check("parseDurationOrNull 支持 '0:18' 与 '03:17:23'", parseDurationOrNull("0:18") === 18 && parseDurationOrNull("03:17:23") === 3 * 3600 + 17 * 60 + 23);
+  check("parseDurationOrNull 非法/空值返回 null", parseDurationOrNull("") === null && parseDurationOrNull("abc") === null && parseDurationOrNull(null) === null);
+  check("搜索字段 play/like/favorites/review/typename 映射正确", sItem.view === 22670199 && sItem.like === 626359 && sItem.favorite === 954505 && sItem.reply === 381082 && sItem.tname === "计算机技术");
+  check("搜索 tag 字符串拆成数组", JSON.stringify(sItem.tags) === JSON.stringify(["程序员", "Python教程", "数据分析", "IT"]), JSON.stringify(sItem.tags));
+  check("搜索 author/mid 正确映射", sItem.ownerName === "Python官方课程" && sItem.ownerMid === 3546597933714079);
+
+  // 空 tag 字段不能变成空数组以外的脏值，缺字段保持 null
+  const rawSearchNoTag = { type: "video", bvid: "BVnotag", title: "测试", tag: "  ", duration: "" };
+  const sNoTag = itemFromRelated(rawSearchNoTag);
+  check("搜索空 tag 返回 null、空时长返回 null", sNoTag.tags === null && sNoTag.duration === null);
+
+  // 关键：remoteEnabled=false 且无 remote.tags 时，本地自带 item.tags 也能直接命中 tagKeyword
+  const tagRule = [{ id: "tr1", enabled: true, metric: "tagKeyword", op: "contains", value: ["Python教程"] }];
+  const rLocalTag = evaluate(sItem, { rules: tagRule, whitelist: {}, blockedUps: {}, remoteEnabled: false, remote: {} });
+  check("remoteEnabled=false 时本地 item.tags 仍可直接命中 tagKeyword", rLocalTag.decision === "block", rLocalTag.decision);
+
+  const rLocalTagWl = evaluate(sItem, {
+    rules: tagRule,
+    whitelist: { tagKeywords: ["程序员"] },
+    blockedUps: {},
+    remoteEnabled: false,
+    remote: {},
+  });
+  check("remoteEnabled=false 时本地 item.tags 也能命中白名单 tagKeywords", rLocalTagWl.decision === "pass" && /白名单标签词/.test(rLocalTagWl.reason || ""), String(rLocalTagWl.reason));
+
+  const rNoLocalTag = evaluate(sNoTag, { rules: tagRule, whitelist: {}, blockedUps: {}, remoteEnabled: false, remote: {} });
+  check("无本地 tags 且 remoteEnabled=false 时仍跳过（不误杀）", rNoLocalTag.decision === "pass", rNoLocalTag.decision);
+
+  // UP 频率规则在 remoteEnabled=false 时仍然跳过
+  const upRule = [{ id: "ur1", enabled: true, metric: "upPost24h", op: "gte", value: 1 }];
+  const rUpOff = evaluate(sItem, { rules: upRule, whitelist: {}, blockedUps: {}, remoteEnabled: false, remote: {} });
+  check("remoteEnabled=false 时 UP 频率规则不生效", rUpOff.decision === "pass", rUpOff.decision);
+
+  // search 设置归一化
+  const defSearch = normalizeSettings(null).search;
+  check("设置默认：search.enabled=true, hidePromo=true, remote=false", defSearch.enabled === true && defSearch.hidePromo === true && defSearch.remote === false, JSON.stringify(defSearch));
+  const customSearch = normalizeSettings({ search: { enabled: false, hidePromo: false, remote: true } }).search;
+  check("自定义 search 设置不被覆盖", customSearch.enabled === false && customSearch.hidePromo === false && customSearch.remote === true, JSON.stringify(customSearch));
 }
 
 // ---------------------------------------------------------------------------

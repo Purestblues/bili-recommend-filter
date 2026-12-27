@@ -1,6 +1,6 @@
 # AGENTS.md · B站推荐过滤扩展
 
-Chrome MV3 扩展，过滤 B 站视频播放页右侧「接下来播放」推荐区，以及主站首页的推荐流。纯原生 JS，零依赖、零构建。
+Chrome MV3 扩展，过滤 B 站视频播放页右侧「接下来播放」推荐区、主站首页推荐流，以及搜索结果页。纯原生 JS，零依赖、零构建。
 
 ## 维护规则
 
@@ -18,9 +18,11 @@ npm run save    # 保存可靠性：点保存/切走/关浏览器重启（13 项
 npm run picker  # 标题拆字选词（23 项）
 npm run fallback # 关键词首尾空格 + 元数据缺失兜底 + 晚到重判 + 第一张卡（15 项，没有 .next-play 的页面会 SKIP 3 项）
 npm run home    # 主站首页：候选采集 / 标题兜底 / 类别开关 / 视口懒取（24 项，需要联网）
+npm run search  # 搜索页：SSR 采集 / 标题清洗 / 本地 tag 免请求 / 推广隐藏 / 翻页（需要联网）
 npm run videoad # 播放页侧栏推广卡：活动页广告 / 广告横幅 / 对照组不被误藏（19 项，需要联网）
 npm run exempt  # 当前 UP 豁免：同 UP 的卡不被藏 / 别家照藏 / 关开关后回到旧行为（18 项，需要联网）
 npm run sync    # WebDAV 同步：合并/删除传播/墓碑回收 + 真服务器双机演练 + 真浏览器自动同步（45 项）
+npm run s3      # S3 同步 + 加密导出 + syncPrefs + 新版 Nord Frost 管理页综合验证
 npm run webdav  # 同上，但强制要求真网络部分（缺 BRF_WEBDAV_* 环境变量直接失败）
 ```
 
@@ -43,14 +45,16 @@ src/lib/                   纯逻辑，无 DOM、无 chrome API 依赖（default
   defaults.js              设置结构、归一化、chrome.storage 读写封装
   wbi.js                   WBI 签名 + 自实现 md5（service worker 里没有 md5）
   promo.js                 侧栏推广卡判据（活动页链接 / 运营推荐位 / 打点域 / 广告位 class），纯逻辑
-  sync.js                  WebDAV 同步的纯逻辑：设置 ↔ 载荷 ↔ 多机合并（带时间戳与墓碑）
+  sync.js                  WebDAV/S3 同步纯逻辑：设置 ↔ 载荷 ↔ 多机合并（带时间戳、墓碑、可选偏好）
+  s3.js                    纯 S3 协议工具：AWS SigV4 签名、Path/Virtual-Hosted URL、XML 解析
+  crypto.js                备份加解密：PBKDF2-SHA256 + AES-256-GCM，含账号时强制加密
 src/content/
   inject.js                MAIN world。读 window.__INITIAL_STATE__.related（主）+ hook fetch/XHR（备）
   content.js               扫 DOM、按 bvid 关联、判定、摘卡片、悬浮快捷按钮
   content.css              快捷按钮与占位样式
 src/background/sw.js       消息路由、远程抓取（标签/UP频率）、限速队列、缓存、风控退避
-src/background/dav-sync.js WebDAV 同步引擎：读写远端、合并、回写本地、失败重试
-src/options/               规则编辑器（规则/批量关键词/名单/预设/播放页/主站/高级/日志）
+src/background/dav-sync.js 多端云同步与快照引擎：WebDAV / S3 适配、合并、回写、快照列表/恢复/删除
+src/options/               Nord Frost UI 管理页（左栏 3 组 6 项：过滤策略/黑白名单/生效页面/云同步与备份/行为与高级/命中日志）
 src/popup/                 当前页统计、总开关、本页命中记录
 tools/
   test-rules.mjs           规则引擎单测 + 推广判据（169 项），用 fixtures 里的真实接口数据
@@ -62,9 +66,11 @@ tools/
   test-titlepicker.mjs     标题拆字选词 → 逗号切分 → 提交（23 项）
   test-fallback.mjs        关键词首尾空格 + 无元数据卡片走 DOM 兜底 + 元数据晚到重判 + 第一张卡（15 项）
   test-home.mjs            主站首页端到端：候选采集 / 标题兜底 / 类别开关 / 视口懒取（24 项）
+  test-search.mjs          搜索页端到端：__pinia 采集 / 标题清洗 / 本地 tag 免请求 / 推广隐藏 / 翻页
   test-videoad.mjs         播放页侧栏推广卡：注入假推广卡 + 真实广告位，验证藏 / 恢复 / 不误伤（19 项）
   test-exempt-up.mjs       当前 UP 豁免：全 UP 拉黑后同 UP 的卡仍可见 + 关开关后失效（18 项）
   test-sync.mjs            WebDAV 同步：纯逻辑 + 真服务器双机演练 + 真浏览器自动同步（45 项）
+  test-s3.mjs              S3 SigV4 / 加密导出 / syncPrefs / 本地 Mock S3 全链路 / 新版管理页验证
   chrome.mjs               解析本机 Chrome/Edge/Chromium 路径（BRF_CHROME 环境变量优先，三平台探测）
   pack.mjs                 打发布 zip（out/bili-recommend-filter-<版本>.zip），自实现 ZIP 写入，零依赖
   cdp.mjs                  极简 CDP 客户端（无依赖）
@@ -149,9 +155,17 @@ LICENSE                   MIT
 
 **设置代际（state.gen）不能删。** 判定是异步的（要 await 动态 import 和远程请求）。如果设置在中途变了，正在跑的判定必须作废（`if (gen !== state.gen) return;`），否则会出现「旧设置算到一半 → 新设置到达 → 卡片被标记已完成 → 永不重判」的 bug。这个 bug 曾经让 20 条里只过滤掉 13 条。
 
-## WebDAV 多机同步（v0.4.0 起）
+## 多端云同步与备份（WebDAV / S3，v0.4.0 起）
 
-同步的是「判定依据」：规则表、批量关键词、白名单、黑名单。播放页/主站的显示偏好、远程开关、命中日志都留在本机，各机器可以不同。
+**协议二选一，配置独立保存。** `brf_sync` 同时存 WebDAV 与 S3 两套配置，`provider` 决定当前生效协议，切换互不覆盖。S3 端使用 `src/lib/s3.js` 的原生 WebCrypto AWS Signature V4 签名（零依赖），同时支持 Path-Style（R2/MinIO/RustFS/B2）和 Virtual-Hosted-Style（阿里云 OSS/腾讯云 COS，`s3OriginPattern` 会自动申请 `https://bucket.endpoint/*` 权限）。
+
+**同步范围可选扩展。** 默认只同步规则表、批量关键词、白名单、黑名单；开启 `syncPrefs`（「同时同步页面与高级偏好」）后，`src/lib/sync.js` 的 `PREF_PATHS`（播放页/主站/搜索页开关、主题、隐藏动作、远程预算等）也会按独立时间戳做 LWW 合并。
+
+**云端快照备份。** 每次同步推送前自动留档（`backup/settings-*.json`，保留最近 10 份），同时支持手动一键备份完整快照（`backup/manual-*.json`，保留最近 10 份）、可视化列表查看、一键恢复（同步刷新基线时间戳防止被旧云端覆盖）与删除。**云端快照绝不含 `brf_sync` 账号密钥。**
+
+**本地全量导出与强制加密。** 导出包含全部个性化配置（规则、关键词、黑白名单、页面开关、高级参数、主题）。勾选「同时导出云同步账号与密钥」时，UI 自动锁定加密开关且 `src/lib/crypto.js` 的 `buildExportEnvelope()` 在代码层硬校验必须提供非空密码，使用 PBKDF2-SHA256（21 万次迭代）+ AES-256-GCM 认证加密；导入加密包时使用页内遮罩密码弹窗 `#pwdModal` 解密，输错密码提示重试且不破坏现有配置。
+
+**管理页架构（Nord Frost UI）。** 左侧固定导航栏分 3 组 6 项（过滤策略[规则表/批量关键词/预设包]、黑白名单、生效页面[播放页/主站/搜索页]、云同步与备份、行为与高级、命中日志），采用 1px 细边框、无模糊/发光阴影、等宽数字（`tnum`）并支持自动/浅色（Snow Storm）/深色（Polar Night）主题。
 
 **云端存的是「逐条记录的集合」，不是整份 settings.json。** 这是整个设计的地基：整文件覆盖一定会丢数据（A 机加词、B 机加规则，谁后写谁赢）。所以 `src/lib/sync.js` 把设置拆成记录：关键词规则按「指标 + 匹配方式」分组（组里逐词记录）、数值规则按规则 id、名单按条目。每条记录带 `u`（更新时间）和 `d`（墓碑）。合并就是逐 key 取 `u` 大的那份，因此并集、冲突、删除三种情况都能收敛。
 
@@ -208,6 +222,20 @@ LICENSE                   MIT
 **popup 必须认首页。** 曾经 `popup.js` 只认 `/^https:\/\/www\.bilibili\.com\/(video|list)\//`，于是在首页上永远显示「当前不是 B 站视频播放页，过滤不会生效」，三个指标全是破折号——但过滤其实一直在跑。现在改成 `pageKind(url)`：`video` / `home` / 空，首页又包括 `/`、`/?…`、`/index.html` 三种形态。改这块时记得同步改 `tools/test-popup-links.mjs`（那里用 mock 的 `chrome.tabs` 模拟视频页和首页两种标签页）。
 
 **测试是独立的。** `npm run home`（24 项）真实打开首页，守的是这六条：首屏不等接口就有候选、标题不是「不感兴趣」、规则能过滤、被藏的是外层 wrapper、类别开关能开能关（含注入的漫画/赛事/推广假卡片）、`home.remote=false` 时零额外请求。播放页那套 `npm run e2e` 断言（右侧列表、related 元数据）在首页完全不适用，不要强行复用。
+
+## 搜索页（第三个页面形态）
+
+除播放页与首页外，`https://search.bilibili.com/*` 搜索结果页也支持过滤。以下是踩过的坑与约定：
+
+**SSR 数据在 `window.__pinia`，不在 `__INITIAL_STATE__`。** 实测综合页 `/all?keyword=...` 首屏视频在 `window.__pinia.searchResponse.searchAllResponse.result` 里（分组数组，`{ result_type: "video", data: [...] }`）；视频标签页在 `window.__pinia.searchTypeResponse.searchTypeResponse.result`。翻页/切标签走 `/x/web-interface/wbi/search/type` 和 `/search/all/v2`。`inject.js` 的 `readPiniaState()`、`unwrapSearchResult()` 和 `WATCHED` 已覆盖这两处。
+
+**搜索接口字段格式与 related 不同，且自带 `tag`。** 标题含 `<em class="keyword">...</em>` 高亮标签和 HTML 实体、时长是字符串（含 `"2398:14"` 这种超过两位的分钟数）、播放/点赞/收藏/评论/分区名分别是 `play`/`like`/`favorites`/`review`/`typename`，`tag` 是逗号分隔字符串。`rules.js` 的 `cleanSearchTitle()`、`parseDurationOrNull()`、`itemFromRelated()` 负责统一清洗映射；`evaluate()` 在 `item.tags` 为数组（本地已有标签）时直接判 `tagKeyword`，不受 `remoteEnabled=false` 限制，零额外请求即可生效。
+
+**hostname 必须显式区分三类页面。** `isHomePage()` 限定 `www.bilibili.com`、`isSearchPage()` 限定 `search.bilibili.com`、`isPlaybackPage()` 限定 `www.bilibili.com` 下的 `/video/` 和 `/list/`，否则 `https://search.bilibili.com/` 根路径会被误判成首页。`manifest.json` 的 `content_scripts` 与 `web_accessible_resources` 都必须包含 `https://search.bilibili.com/*`。
+
+**翻页时要防 Vue 节点复用与 SPA 竞态。** 点击第 2 页时 Vue 会复用旧卡片 DOM 渲染新 `bvid`，`processCard()` 检测到 `dataset.brfBvid !== bvid` 会立即清掉完成与隐藏标记。同时新页接口可能比 1000ms 的 SPA 轮询更早返回，`onRouteChange()` 在搜索页会保留 5 秒内刚入库的 `state.related` 条目并加入 `state.rejudge`，避免把刚到的第 2 页元数据误清空。`syncObserverTarget()` 监听外层 `.search-page-wrapper` / `#i_cecream`，因为翻页/切标签时 `.video-list` 可能被整块替换。
+
+**网格补位与商业推广隐藏。** 搜索网格是 `div.video-list.row > div.col_* > div.bili-video-card`，复用 `collapseTarget()` 隐藏外层 `.col_*` wrapper 即可让后续卡片自动左移补位。`settings.search.hidePromo`（默认开）独立控制 `applySearchPromoFilter()`：隐藏网格里无 bvid 且指向 `cm.bilibili.com` 或带 `.bili-video-card__stats--ad` / `.ad-feedback-entry` 的推广卡，以及顶部的 `.brand-ad-list` / `.activity-game-list` 推广横幅（严格保护包含普通视频、番剧、分页器或导航的节点）。空占位的 `.brand-ad-list`（高度 0 且无内容）不计入 `promoCount`。
 
 ## 播放页右侧的推广卡
 

@@ -11,6 +11,8 @@ import {
   HOME_CATEGORIES,
 } from "../lib/defaults.js";
 import { formatRule, splitKeywordInput, displayKeyword, hasSpace, hasPunct, normalizeKeyword } from "../lib/rules.js";
+import { buildExportEnvelope, decryptJson, isEncryptedBackup } from "../lib/crypto.js";
+import { s3OriginPattern } from "../lib/s3.js";
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -19,16 +21,6 @@ let settings = normalizeSettings(null);
 let saveTimer = null;
 
 // ------------------------------------------------------------------ 保存
-//
-// 曾经用「400ms 防抖自动保存」，结果反复出现「改完不生效 / 刷新变回旧值 / 重启变回旧值」。
-// 根因不是写入失败，而是这条链：
-//   改值 → 内存已更新，但 400ms 定时器还没触发
-//   → 用户切到 B 站（后台标签页的定时器被 Chrome 节流到 ≥1s）
-//   → 切回设置页触发 visibilitychange → refreshFromStorage() 读 storage 里的旧值
-//   → 把内存里的新值覆盖掉 → 定时器随后写入的也是旧值
-//
-// 现在：dirty 标记（有未保存修改就不允许外部值覆盖）+ 显式保存按钮 + 切走前强制落盘。
-
 let dirty = false;
 
 function markDirty() {
@@ -48,7 +40,7 @@ function updateSaveUI() {
   }
 }
 
-/** 把内存里的设置真正写进 storage。返回是否真的写了 */
+/** 把内存里的设置真正写进 storage。绝不把 writeSettings 返回值赋回 settings（防引用脱钩） */
 async function flushSave(showToast) {
   clearTimeout(saveTimer);
   saveTimer = null;
@@ -56,13 +48,7 @@ async function flushSave(showToast) {
     if (showToast) flashSaved("已是最新");
     return false;
   }
-  // 自己写会触发 storage.onChanged，打个时间戳跳过，免得把自己刚填的内容重置掉
   selfWriteUntil = Date.now() + 2000;
-  // ⚠️ 这里绝对不能写成 `settings = await writeSettings(settings)`。
-  // writeSettings 内部走 normalizeSettings，会返回一个全新对象（连 settings.rules 里的每条规则
-  // 都是重新创建的对象）。一旦把 settings 换成新对象，规则表格里每个输入框的事件监听器
-  // 闭包捕获的 rule 就与 settings.rules 脱钩了——之后的编辑全部改在孤儿对象上，
-  // 表现为「改完不生效 / 刷新变回原值 / 重启变回原值」。这个 bug 真实发生过。
   await writeSettings(settings);
   dirty = false;
   updateSaveUI();
@@ -73,17 +59,10 @@ async function flushSave(showToast) {
 function scheduleSave() {
   markDirty();
   clearTimeout(saveTimer);
-  // 短防抖只用来合并连续操作（比如连点几个开关），真正的保证来自保存按钮和页面隐藏时的 flush
   saveTimer = setTimeout(() => flushSave(), 250);
 }
 
-// ------------------------------------------------------------------
-// 外部变更同步
-// 页面上的「屏蔽此UP」「标题词+」、popup 里的总开关、另一个设置页标签，
-// 都会直接改 storage。不同步的话，这个页面会一直显示打开时的快照，
-// 用户会以为操作没生效（真实踩过的坑）。
-// ------------------------------------------------------------------
-
+// ------------------------------------------------------------------ 外部变更同步
 let selfWriteUntil = 0;
 let pendingRefresh = false;
 
@@ -91,21 +70,18 @@ function isEditingInPage() {
   const ae = document.activeElement;
   if (!ae) return false;
   if (ae.tagName !== "INPUT" && ae.tagName !== "TEXTAREA") return false;
-  // 日志页的搜索框之类也算，但那些不在 renderAll 的范围内
   return !!ae.closest(".panel.is-active");
 }
 
 function refreshFromStorage(reason) {
-  // 本地有没落盘的修改时，绝不能用 storage 里的旧值覆盖内存
   if (dirty) return;
   if (isEditingInPage()) {
-    // 用户正在输入，先不抢焦点，等失焦后再刷
     pendingRefresh = true;
     return;
   }
   pendingRefresh = false;
   readSettings().then((next) => {
-    if (dirty) return; // 读的过程中用户又改了
+    if (dirty) return;
     if (JSON.stringify(next) === JSON.stringify(settings)) return;
     settings = next;
     renderAll();
@@ -117,14 +93,13 @@ function initExternalSync() {
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== "local" || !changes["brf_settings"]) return;
-      if (Date.now() < selfWriteUntil) return; // 自己写的
+      if (Date.now() < selfWriteUntil) return;
       refreshFromStorage("配置已更新");
     });
   } catch {
     /* 环境不支持时忽略 */
   }
 
-  // 失焦后补一次刷新，避免用户正在编辑时丢输入
   document.addEventListener(
     "focusout",
     () => {
@@ -136,7 +111,6 @@ function initExternalSync() {
     true,
   );
 
-  // 切走前把未落盘的修改强行写下去；切回来时再对账
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       flushSave();
@@ -145,7 +119,6 @@ function initExternalSync() {
     refreshFromStorage();
   });
 
-  // 关页面 / 关浏览器前再试一次（异步写入不一定能完成，所以主要靠上面的 hidden）
   window.addEventListener("pagehide", () => {
     if (dirty) flushSave();
   });
@@ -162,25 +135,75 @@ function flashSaved(text) {
   el.classList.add("is-ok");
   clearTimeout(el._t);
   el._t = setTimeout(() => {
-    el.textContent = "已保存";
-    el.classList.remove("is-ok");
+    if (!dirty) {
+      el.textContent = "已保存";
+      el.classList.remove("is-ok");
+    }
   }, 1800);
 }
 
-// ------------------------------------------------------------------ 标签页
+// ------------------------------------------------------------------ 导航与主题
+
+const PAGE_META = {
+  rules: { title: "过滤策略", sub: "管理规则表、批量关键词与预设规则包，三者共享同一份规则数据" },
+  lists: { title: "黑白名单", sub: "白名单最高优先级放行，黑名单汇总已屏蔽的 UP 主" },
+  pages: { title: "生效页面", sub: "统一控制播放页、主站首页与搜索页的过滤开关与页面专属行为" },
+  sync: { title: "云同步与备份", sub: "多端云同步（WebDAV / S3）、云端历史快照与本地加密导入导出" },
+  advanced: { title: "行为与高级", sub: "控制隐藏动作、请求预算、主题与日志保留策略" },
+  log: { title: "命中日志", sub: "最近被过滤的视频记录与汇总统计" },
+};
 
 function initTabs() {
   for (const btn of $$(".tab")) {
     btn.addEventListener("click", () => {
+      const key = btn.dataset.tab;
       $$(".tab").forEach((b) => b.classList.toggle("is-active", b === btn));
-      $$(".panel").forEach((p) => p.classList.toggle("is-active", p.id === `panel-${btn.dataset.tab}`));
-      if (btn.dataset.tab === "log") renderLog();
+      $$(".panel").forEach((p) => p.classList.toggle("is-active", p.id === `panel-${key}`));
+      const meta = PAGE_META[key];
+      if (meta) {
+        if ($("#pageTitle")) $("#pageTitle").textContent = meta.title;
+        if ($("#pageSub")) $("#pageSub").textContent = meta.sub;
+      }
+      if (key === "log") renderLog();
+    });
+  }
+}
+
+function initSubTabs() {
+  for (const btn of $$("#ruleSubTabs .seg-btn")) {
+    btn.addEventListener("click", () => {
+      const sub = btn.dataset.sub;
+      $$("#ruleSubTabs .seg-btn").forEach((b) => b.classList.toggle("is-active", b === btn));
+      $$(".sub-panel").forEach((p) => p.classList.toggle("is-active", p.id === `sub-${sub}`));
+    });
+  }
+}
+
+function applyTheme(mode) {
+  const m = ["auto", "light", "dark"].includes(mode) ? mode : "auto";
+  if (m === "auto") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.setAttribute("data-theme", m);
+  }
+  for (const btn of $$("#themeTrack .theme-btn")) {
+    btn.classList.toggle("is-active", btn.dataset.themeOpt === m);
+  }
+  const sel = $("#themeSelect");
+  if (sel && sel.value !== m) sel.value = m;
+}
+
+function initTheme() {
+  for (const btn of $$("#themeTrack .theme-btn")) {
+    btn.addEventListener("click", () => {
+      settings.theme = btn.dataset.themeOpt || "auto";
+      applyTheme(settings.theme);
+      scheduleSave();
     });
   }
 }
 
 // ------------------------------------------------------------ 关键词工具
-
 const KW_METRICS = { title: "titleKeyword", up: "upKeyword", tag: "tagKeyword" };
 
 function splitWords(text) {
@@ -191,15 +214,9 @@ function splitWords(text) {
     .filter((v, i, arr) => arr.indexOf(v) === i);
 }
 
-/**
- * 关键词类的切分：只按换行/逗号/顿号/分号/竖线分，**不 trim**。
- * 因为空格本身可以是合法的过滤词，trim 会把它吃掉。
- * 名单类（白名单/黑名单）继续用 trim 的 splitWords。
- */
 function splitKeywordLines(text) {
   const out = [];
   for (const piece of String(text || "").split(/[\n\r,，、;；|]/)) {
-    // 首尾空白去掉（看不见，不清理就会永远匹配不上），纯空白词保留
     const w = normalizeKeyword(piece);
     if (w === "") continue;
     if (!out.includes(w)) out.push(w);
@@ -238,18 +255,16 @@ function setWords(metric, words) {
 }
 
 // ------------------------------------------------------------------ 规则表
-
 function renderRules() {
   const tbody = $("#ruleRows");
   tbody.innerHTML = "";
   const rules = settings.rules;
   $("#rulesEmpty").style.display = rules.length ? "none" : "block";
 
-  rules.forEach((rule, index) => {
+  rules.forEach((rule) => {
     const tr = document.createElement("tr");
     if (rule.enabled === false) tr.classList.add("is-off");
 
-    // 启用
     const tdOn = document.createElement("td");
     const cb = document.createElement("input");
     cb.type = "checkbox";
@@ -262,7 +277,6 @@ function renderRules() {
     tdOn.appendChild(cb);
     tr.appendChild(tdOn);
 
-    // 指标
     const tdMetric = document.createElement("td");
     const selMetric = document.createElement("select");
     for (const group of METRIC_GROUPS) {
@@ -272,8 +286,7 @@ function renderRules() {
         if (m.group !== group) continue;
         const opt = document.createElement("option");
         opt.value = m.key;
-        opt.textContent = m.label;
-        if (m.remote) opt.textContent += " ⚡";
+        opt.textContent = m.label + (m.remote ? " ⚡" : "");
         if (m.key === rule.metric) opt.selected = true;
         og.appendChild(opt);
       }
@@ -293,13 +306,12 @@ function renderRules() {
     if (isRemoteMetric(rule.metric)) {
       const tag = document.createElement("span");
       tag.className = "tag-remote";
-      tag.textContent = "额外请求";
+      tag.textContent = rule.metric === "tagKeyword" ? "搜索免请求" : "额外请求";
       metricWrap.appendChild(tag);
     }
     tdMetric.appendChild(metricWrap);
     tr.appendChild(tdMetric);
 
-    // 条件
     const tdOp = document.createElement("td");
     const selOp = document.createElement("select");
     for (const op of operatorsFor(rule.metric)) {
@@ -317,7 +329,6 @@ function renderRules() {
     tdOp.appendChild(selOp);
     tr.appendChild(tdOp);
 
-    // 阈值 / 关键词
     const tdValue = document.createElement("td");
     const wrap = document.createElement("div");
     wrap.className = "value-cell";
@@ -335,16 +346,13 @@ function renderRules() {
         const punctCount = words.filter((w) => hasPunct(w)).length;
         const parts = [];
         if (spaceCount) {
-          parts.push(
-            `${spaceCount} 个含空格：${words.filter((w) => hasSpace(w)).map(displayKeyword).join("、")}`,
-          );
+          parts.push(`${spaceCount} 个含空格：${words.filter((w) => hasSpace(w)).map(displayKeyword).join("、")}`);
         }
         if (punctCount) parts.push(`${punctCount} 个含标点，容易误伤`);
         cellHint.textContent = parts.join("；");
         cellHint.style.display = parts.length ? "block" : "none";
       };
       refreshHint();
-
       input.addEventListener("change", () => {
         rule.value = splitKeywordInput(input.value);
         input.value = rule.value.join(", ");
@@ -391,11 +399,10 @@ function renderRules() {
     tdValue.appendChild(wrap);
     tr.appendChild(tdValue);
 
-    // 备注
     const tdNote = document.createElement("td");
     const note = document.createElement("input");
     note.type = "text";
-    note.placeholder = "为什么加这条？";
+    note.placeholder = "备注";
     note.value = rule.note || "";
     note.addEventListener("change", () => {
       rule.note = note.value;
@@ -404,7 +411,6 @@ function renderRules() {
     tdNote.appendChild(note);
     tr.appendChild(tdNote);
 
-    // 删除
     const tdDel = document.createElement("td");
     const del = document.createElement("button");
     del.className = "icon-btn";
@@ -424,16 +430,6 @@ function renderRules() {
 }
 
 // -------------------------------------------------------------- 关键词面板
-
-/**
- * 关键词的「看不见」提示。
- *
- * 空格作为过滤词时，输入框里什么都看不见，用户会以为自己没加成功。
- * 所以凡是展示关键词的地方，都在旁边用 ␣ 标出空白、并补一句 (这有一个空格)。
- *
- * 注意：提示只存在于这些提示元素里，输入框的 value 一个字都不改——
- * 一旦把提示写进 value，提交时就会把提示文案当成关键词存进去。
- */
 function renderKeywordHints(id, words) {
   const countEl = $(`#${id}Count`);
   const box = $(`#${id}Preview`);
@@ -455,7 +451,7 @@ function renderKeywordHints(id, words) {
   box.style.display = "flex";
   for (const w of spaceWords) {
     const chip = document.createElement("span");
-    chip.className = "kw-chip kw-chip--space";
+    chip.className = "kw-chip";
     chip.textContent = displayKeyword(w);
     box.appendChild(chip);
   }
@@ -483,7 +479,6 @@ function initKeywords() {
   for (const [id, metric] of Object.entries(map)) {
     const ta = $(`#${id}`);
     ta.addEventListener("change", () => {
-      // 不 trim：空格本身可以是过滤词
       const words = splitKeywordLines(ta.value);
       setWords(metric, words);
       ta.value = words.join("\n");
@@ -495,7 +490,6 @@ function initKeywords() {
 }
 
 // ------------------------------------------------------------------ 名单
-
 function renderLists() {
   $("#wlMids").value = (settings.whitelist.upMids || []).join("\n");
   $("#wlNames").value = (settings.whitelist.upNames || []).join("\n");
@@ -523,7 +517,6 @@ function initLists() {
 }
 
 // ------------------------------------------------------------------ 预设
-
 function renderPresets() {
   const grid = $("#presetGrid");
   grid.innerHTML = "";
@@ -580,95 +573,273 @@ function renderPresets() {
     });
     row.appendChild(btn);
     card.appendChild(row);
-
     grid.appendChild(card);
   }
 }
 
-// ---------------------------------------------------------- 备份 / 迁移
+// ------------------------------------------------------------------ 密码弹窗
+function promptPasswordModal({
+  title = "输入解密密码",
+  desc = "此备份包已加密，请输入导出时设置的密码。",
+  error = "",
+} = {}) {
+  return new Promise((resolve) => {
+    const backdrop = $("#pwdModal");
+    const titleEl = $("#pwdModalTitle");
+    const descEl = $("#pwdModalDesc");
+    const input = $("#pwdModalInput");
+    const errEl = $("#pwdModalError");
+    const btnCancel = $("#pwdModalCancel");
+    const btnOk = $("#pwdModalOk");
 
-function exportPayload() {
-  return {
-    app: "bili-recommend-filter",
-    version: settings.version || 1,
-    exportedAt: new Date().toISOString(),
+    titleEl.textContent = title;
+    descEl.textContent = desc;
+    input.value = "";
+    errEl.textContent = error;
+    backdrop.hidden = false;
+    setTimeout(() => input.focus(), 20);
+
+    const finish = (val) => {
+      backdrop.hidden = true;
+      btnOk.onclick = null;
+      btnCancel.onclick = null;
+      input.onkeydown = null;
+      resolve(val);
+    };
+
+    const submit = () => {
+      if (!input.value) {
+        errEl.textContent = "密码不能为空";
+        input.focus();
+        return;
+      }
+      finish(input.value);
+    };
+
+    btnOk.onclick = submit;
+    btnCancel.onclick = () => finish(null);
+    input.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submit();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        finish(null);
+      }
+    };
+  });
+}
+
+// ---------------------------------------------------------- 备份 / 加密导入导出
+function setExportMsg(text, ok = false) {
+  const el = $("#exportMsg");
+  if (!el) return;
+  el.textContent = text || "";
+  el.classList.toggle("is-ok", ok);
+}
+
+function updateExportOptionsUI() {
+  const inc = $("#exportIncludeSync")?.checked === true;
+  const encBox = $("#exportEncrypt");
+  const encLabel = $("#exportEncryptLabel");
+  const lockHint = $("#exportEncryptLockHint");
+  const pwdBox = $("#exportPwdBox");
+
+  if (inc) {
+    if (encBox) {
+      encBox.checked = true;
+      encBox.disabled = true;
+    }
+    if (encLabel) encLabel.classList.add("is-locked");
+    if (lockHint) lockHint.hidden = false;
+  } else {
+    if (encBox) encBox.disabled = false;
+    if (encLabel) encLabel.classList.remove("is-locked");
+    if (lockHint) lockHint.hidden = true;
+  }
+  const needPwd = inc || encBox?.checked === true;
+  if (pwdBox) pwdBox.hidden = !needPwd;
+  setExportMsg("");
+}
+
+async function buildCurrentExport() {
+  const includeSyncAccount = $("#exportIncludeSync")?.checked === true;
+  const encrypt = includeSyncAccount || $("#exportEncrypt")?.checked === true;
+  const password = $("#exportPassword")?.value || "";
+  const confirmPwd = $("#exportPasswordConfirm")?.value || "";
+
+  if (encrypt) {
+    if (!password) {
+      setExportMsg(includeSyncAccount ? "包含云同步账号信息时必须设置加密密码" : "请先设置加密密码");
+      $("#exportPassword")?.focus();
+      return null;
+    }
+    if (password !== confirmPwd) {
+      setExportMsg("两次输入的密码不一致，请重新确认");
+      $("#exportPasswordConfirm")?.focus();
+      return null;
+    }
+  }
+
+  let syncAccount = null;
+  if (includeSyncAccount) {
+    const res = await ask("SYNC_EXPORT_ACCOUNT");
+    if (!res?.ok || !res.account) {
+      setExportMsg("读取云同步账号信息失败，已取消导出");
+      return null;
+    }
+    syncAccount = res.account;
+  }
+
+  const envelope = await buildExportEnvelope({
     settings,
+    syncAccount,
+    includeSyncAccount,
+    encrypt,
+    password,
+  });
+  setExportMsg(encrypt ? "已生成加密备份包" : "已生成配置备份包", true);
+  return {
+    text: JSON.stringify(envelope, null, 2),
+    encrypted: encrypt,
+    includesCredentials: includeSyncAccount,
   };
 }
 
-/** 导入前的统一校验 + 应用。返回导入的规则条数，用户取消则返回 null */
-async function applyImported(parsed) {
-  const raw = parsed && parsed.settings ? parsed.settings : parsed;
-  if (!raw || typeof raw !== "object") throw new Error("文件内容不是有效的 JSON 对象");
-  if (!Array.isArray(raw.rules)) throw new Error("文件里没有找到规则列表（rules）");
+/** 解密并导入（支持明文或加密 JSON，也支持恢复云同步账号） */
+async function handleImportRawText(rawText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error("文件内容不是有效的 JSON");
+  }
 
-  const next = normalizeSettings(raw);
-  const msg =
-    `将导入 ${next.rules.length} 条规则、${(next.whitelist.upNames || []).length} 个白名单 UP、` +
-    `${(next.blockedUps.mids || []).length} 个黑名单 UP。\n\n这会覆盖当前全部配置，确定吗？`;
+  let inner = parsed;
+  let wasEncrypted = false;
+  if (isEncryptedBackup(parsed)) {
+    wasEncrypted = true;
+    const desc = parsed.includesCredentials
+      ? "此备份包包含云同步账号与密钥（已加密），请输入导出时设置的密码。"
+      : "此备份包已加密，请输入导出时设置的密码。";
+    let decrypted = null;
+    let lastError = "";
+    while (!decrypted) {
+      const pwd = await promptPasswordModal({ title: "输入解密密码", desc, error: lastError });
+      if (pwd === null) return null; // 用户取消
+      try {
+        decrypted = await decryptJson(parsed, pwd);
+      } catch (err) {
+        lastError = err.message || "密码错误或备份文件已损坏，请重试";
+      }
+    }
+    inner = decrypted;
+  }
+
+  const rawSettings = inner && inner.settings ? inner.settings : inner;
+  const syncAccount = inner && inner.syncAccount && typeof inner.syncAccount === "object" ? inner.syncAccount : null;
+  if (!rawSettings || typeof rawSettings !== "object") throw new Error("文件内容不是有效的 JSON 对象");
+  if (!Array.isArray(rawSettings.rules)) throw new Error("文件里没有找到规则列表（rules）");
+
+  const next = normalizeSettings(rawSettings);
+  const parts = [
+    `${next.rules.length} 条规则`,
+    `${(next.whitelist.upNames || []).length} 个白名单 UP`,
+    `${(next.blockedUps.mids || []).length} 个黑名单 UP`,
+    "全部页面与高级偏好",
+  ];
+  if (syncAccount) parts.push("云同步账号配置（WebDAV / S3）");
+  const msg = `将导入 ${parts.join("、")}。\n\n这会覆盖当前全部配置，确定吗？`;
   if (!confirm(msg)) return null;
 
   settings = next;
   dirty = true;
   await flushSave();
   renderAll();
-  return next.rules.length;
+
+  if (syncAccount) {
+    const saved = await ask("SYNC_SAVE", syncAccount);
+    if (saved?.ok) {
+      syncConfig = saved.config;
+      syncFieldsFromConfig(syncConfig);
+      renderSyncStatus("已导入云同步账号配置。若在新设备使用，请点击「保存并测试」完成浏览器授权。");
+    }
+  }
+  const suffix = syncAccount ? "，并已导入云同步账号（在新设备使用请点「保存并测试」授权）" : "";
+  setExportMsg(`${wasEncrypted ? "解密并" : ""}导入成功，共 ${next.rules.length} 条规则`, true);
+  return { count: next.rules.length, suffix, hasSync: !!syncAccount };
 }
 
 function initBackup() {
-  // 导出到本地文件
-  $("#btnExportFile").addEventListener("click", () => {
-    const text = JSON.stringify(exportPayload(), null, 2);
-    const blob = new Blob([text], { type: "application/json;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const d = new Date();
-    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `bili-recommend-filter-${stamp}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  $("#exportIncludeSync")?.addEventListener("change", updateExportOptionsUI);
+  $("#exportEncrypt")?.addEventListener("change", updateExportOptionsUI);
+  updateExportOptionsUI();
+
+  $("#btnExportFile").addEventListener("click", async () => {
+    try {
+      const built = await buildCurrentExport();
+      if (!built) return;
+      const blob = new Blob([built.text], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = built.encrypted
+        ? `bili-recommend-filter-${stamp}.encrypted.json`
+        : `bili-recommend-filter-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch (err) {
+      setExportMsg(`导出失败：${err.message}`);
+    }
   });
 
-  // 从本地文件导入
   $("#btnImportFile").addEventListener("click", () => $("#fileInput").click());
   $("#fileInput").addEventListener("change", async (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     try {
       const text = await file.text();
-      const n = applyImported(JSON.parse(text));
-      if (n !== null) alert(`导入成功，共 ${n} 条规则。`);
+      const res = await handleImportRawText(text);
+      if (res !== null) alert(`导入成功，共 ${res.count} 条规则${res.suffix}。`);
     } catch (err) {
+      setExportMsg(`导入失败：${err.message}`);
       alert(`导入失败：${err.message}`);
     } finally {
       e.target.value = "";
     }
   });
 
-  // 文本框导出 / 导入（快速查看、临时粘贴）
-  $("#btnExport").addEventListener("click", () => {
-    $("#jsonBox").value = JSON.stringify(exportPayload(), null, 2);
+  $("#btnExport").addEventListener("click", async () => {
+    try {
+      const built = await buildCurrentExport();
+      if (!built) return;
+      $("#jsonBox").value = built.text;
+    } catch (err) {
+      setExportMsg(`导出失败：${err.message}`);
+    }
   });
 
   $("#btnImport").addEventListener("click", async () => {
     const text = $("#jsonBox").value.trim();
     if (!text) return;
     try {
-      const n = await applyImported(JSON.parse(text));
-      if (n !== null) {
+      const res = await handleImportRawText(text);
+      if (res !== null) {
         $("#jsonBox").value = "";
-        alert(`导入成功，共 ${n} 条规则。`);
+        alert(`导入成功，共 ${res.count} 条规则${res.suffix}。`);
       }
     } catch (err) {
+      setExportMsg(`导入失败：${err.message}`);
       alert(`导入失败：${err.message}`);
     }
   });
 
   $("#btnReset").addEventListener("click", async () => {
-    if (!confirm("恢复默认设置会清空所有规则、白名单、黑名单。确定吗？")) return;
+    if (!confirm("恢复默认设置会清空所有规则、白名单、黑名单与页面偏好。确定吗？")) return;
     settings = normalizeSettings(null);
     dirty = true;
     await flushSave(true);
@@ -677,7 +848,6 @@ function initBackup() {
 }
 
 // ------------------------------------------------------------------ 高级
-
 function renderAdvanced() {
   $("#masterEnabled").checked = settings.enabled !== false;
   $("#action").value = settings.action || "hide";
@@ -686,6 +856,7 @@ function renderAdvanced() {
   $("#likeRateMinView").value = settings.likeRateMinView;
   $("#quickButtons").checked = settings.quickButtons !== false;
   $("#logLimit").value = settings.logLimit;
+  applyTheme(settings.theme || "auto");
 }
 
 function initAdvanced() {
@@ -695,6 +866,11 @@ function initAdvanced() {
   });
   $("#action").addEventListener("change", (e) => {
     settings.action = e.target.value;
+    scheduleSave();
+  });
+  $("#themeSelect")?.addEventListener("change", (e) => {
+    settings.theme = e.target.value;
+    applyTheme(settings.theme);
     scheduleSave();
   });
   $("#remoteEnabled").addEventListener("change", (e) => {
@@ -717,18 +893,14 @@ function initAdvanced() {
     settings.logLimit = Number(e.target.value) || 200;
     scheduleSave();
   });
-
   initBackup();
 }
 
 // ------------------------------------------------------------------ 日志
-
 async function renderLog() {
   const [stats, log] = await Promise.all([readStats(), readLog()]);
   const box = $("#statsBox");
-  const days = Object.keys(stats.byDay || {})
-    .sort()
-    .slice(-7);
+  const days = Object.keys(stats.byDay || {}).sort().slice(-7);
   const recent = days.reduce((a, d) => a + (stats.byDay[d] || 0), 0);
   box.innerHTML = "";
   const cards = [
@@ -772,71 +944,38 @@ function initLog() {
   });
 }
 
-// ------------------------------------------------------------------ 初始化
-
-function renderAll() {
-  renderRules();
-  renderKeywords();
-  renderLists();
-  renderAdvanced();
-  renderVideo();
-  renderHome();
-}
-
-// ------------------------------------------------------------------ 播放页
-//
-// 两个开关：侧栏推广卡没有 bvid，规则引擎无法判定，只能按推广信号整卡隐藏（见 src/lib/promo.js）；
-// 「当前 UP 豁免」是身份级拦截，判定前短路，活逻辑在 rules.js 的 exemptCurrentOwner()。
-
+// ------------------------------------------------------------------ 生效页面
 function initVideo() {
-  const box = $("#videoHidePromo");
-  if (box) {
-    box.addEventListener("change", (e) => {
-      settings.video.hidePromo = e.target.checked;
-      scheduleSave();
-    });
-  }
-  const exempt = $("#videoExemptUp");
-  if (exempt) {
-    exempt.addEventListener("change", (e) => {
-      settings.video.exemptCurrentUp = e.target.checked;
-      scheduleSave();
-    });
-  }
+  $("#videoHidePromo")?.addEventListener("change", (e) => {
+    settings.video.hidePromo = e.target.checked;
+    scheduleSave();
+  });
+  $("#videoExemptUp")?.addEventListener("change", (e) => {
+    settings.video.exemptCurrentUp = e.target.checked;
+    scheduleSave();
+  });
 }
 
 function renderVideo() {
-  const box = $("#videoHidePromo");
-  if (box) box.checked = !settings.video || settings.video.hidePromo !== false;
-  const exempt = $("#videoExemptUp");
-  if (exempt) exempt.checked = !settings.video || settings.video.exemptCurrentUp !== false;
+  if ($("#videoHidePromo")) $("#videoHidePromo").checked = !settings.video || settings.video.hidePromo !== false;
+  if ($("#videoExemptUp")) $("#videoExemptUp").checked = !settings.video || settings.video.exemptCurrentUp !== false;
 }
 
-// ------------------------------------------------------------------ 主站
-
 function initHome() {
-  const on = $("#homeEnabled");
-  const remote = $("#homeRemote");
-  if (on) {
-    on.addEventListener("change", (e) => {
-      settings.home.enabled = e.target.checked;
-      scheduleSave();
-    });
-  }
-  if (remote) {
-    remote.addEventListener("change", (e) => {
-      settings.home.remote = e.target.checked;
-      scheduleSave();
-    });
-  }
+  $("#homeEnabled")?.addEventListener("change", (e) => {
+    settings.home.enabled = e.target.checked;
+    scheduleSave();
+  });
+  $("#homeRemote")?.addEventListener("change", (e) => {
+    settings.home.remote = e.target.checked;
+    scheduleSave();
+  });
 }
 
 function renderHome() {
   const h = settings.home || {};
-  const on = $("#homeEnabled");
-  const remote = $("#homeRemote");
-  if (on) on.checked = h.enabled !== false;
-  if (remote) remote.checked = h.remote === true;
+  if ($("#homeEnabled")) $("#homeEnabled").checked = h.enabled !== false;
+  if ($("#homeRemote")) $("#homeRemote").checked = h.remote === true;
 
   const box = $("#homeCategories");
   if (!box) return;
@@ -860,14 +999,42 @@ function renderHome() {
   }
 }
 
+function initSearch() {
+  $("#searchEnabled")?.addEventListener("change", (e) => {
+    settings.search.enabled = e.target.checked;
+    scheduleSave();
+  });
+  $("#searchHidePromo")?.addEventListener("change", (e) => {
+    settings.search.hidePromo = e.target.checked;
+    scheduleSave();
+  });
+  $("#searchRemote")?.addEventListener("change", (e) => {
+    settings.search.remote = e.target.checked;
+    scheduleSave();
+  });
+}
+
+function renderSearch() {
+  const sc = settings.search || {};
+  if ($("#searchEnabled")) $("#searchEnabled").checked = sc.enabled !== false;
+  if ($("#searchHidePromo")) $("#searchHidePromo").checked = sc.hidePromo !== false;
+  if ($("#searchRemote")) $("#searchRemote").checked = sc.remote === true;
+}
+
+function renderAll() {
+  renderRules();
+  renderKeywords();
+  renderLists();
+  renderAdvanced();
+  renderVideo();
+  renderHome();
+  renderSearch();
+}
+
 function initSaveButton() {
-  const btn = $("#saveNow");
-  if (btn) {
-    btn.addEventListener("click", async () => {
-      await flushSave(true);
-    });
-  }
-  // Ctrl/Cmd + S 也能保存，符合习惯
+  $("#saveNow")?.addEventListener("click", async () => {
+    await flushSave(true);
+  });
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === "s") {
       e.preventDefault();
@@ -876,17 +1043,9 @@ function initSaveButton() {
   });
 }
 
-
-// ------------------------------------------------------------------ WebDAV 同步
-//
-// 同步本身跑在 service worker 里（src/background/dav-sync.js），这里只负责：
-//   1) 读写 brf_sync 里的服务器地址 / 账号 / 应用密码
-//   2) 申请访问该服务器的权限（必须在用户点击的同一个事件里调 chrome.permissions.request）
-//   3) 显示状态、触发「立即同步」
-//
-// 注意：凭据存在 brf_sync，不写进 brf_settings —— 否则「导出配置」会把应用密码打进 JSON。
-
+// ------------------------------------------------------------------ 云同步与快照
 let syncConfig = null;
+let currentProvider = "webdav";
 
 function originPatternOf(url) {
   try {
@@ -913,6 +1072,49 @@ function fmtTime(ts) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+function fmtBackupNameTime(name) {
+  const m = String(name || "").match(/(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/);
+  if (!m) return name;
+  return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`;
+}
+
+function fmtSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  return `${(n / 1024).toFixed(1)} KB`;
+}
+
+function setProviderUI(provider) {
+  currentProvider = provider === "s3" ? "s3" : "webdav";
+  if ($("#syncProvider")) $("#syncProvider").value = currentProvider;
+  $("#syncProviderWebdav")?.classList.toggle("is-active", currentProvider === "webdav");
+  $("#syncProviderS3")?.classList.toggle("is-active", currentProvider === "s3");
+  if ($("#syncFieldsWebdav")) $("#syncFieldsWebdav").hidden = currentProvider !== "webdav";
+  if ($("#syncFieldsS3")) $("#syncFieldsS3").hidden = currentProvider !== "s3";
+}
+
+function collectSyncForm() {
+  return {
+    enabled: $("#syncEnabled").checked,
+    provider: currentProvider,
+    syncPrefs: $("#syncPrefs").checked,
+    url: $("#syncUrl").value.trim(),
+    user: $("#syncUser").value.trim(),
+    pass: $("#syncPass").value,
+    dir: $("#syncDir").value.trim() || "bili-recommend-filter",
+    s3: {
+      endpoint: $("#s3Endpoint").value.trim(),
+      region: $("#s3Region").value.trim() || "auto",
+      bucket: $("#s3Bucket").value.trim(),
+      prefix: $("#s3Prefix").value.trim() || "bili-recommend-filter",
+      accessKeyId: $("#s3AccessKey").value.trim(),
+      secretAccessKey: $("#s3SecretKey").value,
+      pathStyle: $("#s3PathStyle").checked,
+    },
+  };
+}
+
 function renderSyncStatus(extra) {
   const box = $("#syncStatus");
   if (!box) return;
@@ -920,9 +1122,9 @@ function renderSyncStatus(extra) {
   const lines = [];
   if (!cfg || !cfg.enabled) {
     lines.push("还没开启同步。");
-    if (cfg && (cfg.url || cfg.user)) lines.push("已填好地址，勾上「开启同步」并点「保存并测试」才会开始同步。");
   } else {
-    lines.push(`最后成功同步：${fmtTime(cfg.lastOkAt)}　云端版本：${cfg.lastRev || 0}`);
+    const proto = cfg.provider === "s3" ? "S3" : "WebDAV";
+    lines.push(`当前协议：${proto}　最后成功同步：${fmtTime(cfg.lastOkAt)}　云端版本：${cfg.lastRev || 0}`);
   }
   if (extra) lines.push(extra);
   if (cfg && cfg.lastError) lines.push(`最近一次失败（${fmtTime(cfg.lastErrorAt)}）：${cfg.lastError}`);
@@ -933,17 +1135,26 @@ function renderSyncStatus(extra) {
     div.textContent = t;
     box.appendChild(div);
   }
-  if (cfg && cfg.lastError) box.classList.add("is-error");
-  else box.classList.remove("is-error");
+  box.classList.toggle("is-error", !!(cfg && cfg.lastError));
 }
 
 function syncFieldsFromConfig(cfg) {
   if (!cfg) return;
   $("#syncEnabled").checked = cfg.enabled === true;
+  $("#syncPrefs").checked = cfg.syncPrefs === true;
+  setProviderUI(cfg.provider === "s3" ? "s3" : "webdav");
   $("#syncUrl").value = cfg.url || "";
   $("#syncUser").value = cfg.user || "";
   $("#syncPass").value = cfg.pass || "";
   $("#syncDir").value = cfg.dir || "bili-recommend-filter";
+  const s3 = cfg.s3 || {};
+  $("#s3Endpoint").value = s3.endpoint || "";
+  $("#s3Region").value = s3.region || "auto";
+  $("#s3Bucket").value = s3.bucket || "";
+  $("#s3Prefix").value = s3.prefix || "bili-recommend-filter";
+  $("#s3AccessKey").value = s3.accessKeyId || "";
+  $("#s3SecretKey").value = s3.secretAccessKey || "";
+  $("#s3PathStyle").checked = s3.pathStyle !== false;
 }
 
 function ask(type, payload) {
@@ -959,14 +1170,10 @@ function ask(type, payload) {
   });
 }
 
-async function ensureSyncPermission(url) {
-  const pattern = originPatternOf(url);
-  if (!pattern) return { ok: false, message: "服务器地址不是合法 URL（要带 https://）" };
+async function ensureSyncPermission(pattern) {
+  if (!pattern) return { ok: false, message: "云端地址不合法（请检查 URL / Endpoint / Bucket）" };
   const has = await chrome.permissions.contains({ origins: [pattern] });
   if (has) return { ok: true };
-  // 浏览器会弹一次「允许读取和更改 dav.xxx.com 上的数据」，必须用户点允许。
-  // 注意这个 Promise 在用户不理会弹窗时会一直挂着，所以要自己加超时，
-  // 否则「保存并测试」按钮会永远处于禁用状态（headless 下就是这种表现）。
   const granted = await Promise.race([
     chrome.permissions.request({ origins: [pattern] }).catch(() => false),
     new Promise((resolve) => setTimeout(() => resolve("timeout"), 60000)),
@@ -975,12 +1182,102 @@ async function ensureSyncPermission(url) {
   return granted ? { ok: true } : { ok: false, message: "你拒绝了访问该服务器的权限，同步无法工作" };
 }
 
+function renderCloudBackups(backups) {
+  const listEl = $("#cloudBackupList");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (!Array.isArray(backups) || !backups.length) {
+    const p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = "云端还没有历史快照。";
+    listEl.appendChild(p);
+    return;
+  }
+  for (const item of backups) {
+    const row = document.createElement("div");
+    row.className = "backup-item";
+
+    const meta = document.createElement("div");
+    meta.className = "backup-meta";
+    const title = document.createElement("div");
+    title.className = "backup-title";
+    const badge = document.createElement("span");
+    badge.className = item.kind === "manual" ? "badge-accent" : "badge-ok";
+    badge.textContent = item.kind === "manual" ? "手动快照" : "自动留档";
+    const timeText = document.createElement("span");
+    timeText.textContent = fmtBackupNameTime(item.name);
+    title.append(badge, timeText);
+
+    const sub = document.createElement("div");
+    sub.className = "backup-sub";
+    sub.textContent = [item.name, fmtSize(item.size)].filter(Boolean).join(" · ");
+    meta.append(title, sub);
+
+    const actions = document.createElement("div");
+    actions.className = "row";
+    const btnRestore = document.createElement("button");
+    btnRestore.className = "btn btn-mini btn-primary";
+    btnRestore.textContent = "恢复";
+    btnRestore.addEventListener("click", async () => {
+      if (!confirm(`确定从云端快照 ${item.name} 恢复配置吗？这会覆盖当前本地设置。`)) return;
+      btnRestore.disabled = true;
+      $("#cloudBackupMsg").textContent = `正在从 ${item.name} 恢复…`;
+      const res = await ask("SYNC_BACKUP_RESTORE", { name: item.name });
+      btnRestore.disabled = false;
+      if (res?.ok) {
+        settings = await readSettings();
+        renderAll();
+        $("#cloudBackupMsg").textContent = `已从 ${item.name} 恢复（共 ${res.rulesCount} 条规则）。`;
+      } else {
+        $("#cloudBackupMsg").textContent = `恢复失败：${res?.error || "未知错误"}`;
+      }
+    });
+
+    const btnDel = document.createElement("button");
+    btnDel.className = "btn btn-mini btn-danger";
+    btnDel.textContent = "删除";
+    btnDel.addEventListener("click", async () => {
+      if (!confirm(`确定删除云端快照 ${item.name} 吗？`)) return;
+      btnDel.disabled = true;
+      const res = await ask("SYNC_BACKUP_DELETE", { name: item.name });
+      if (res?.ok) {
+        $("#cloudBackupMsg").textContent = `已删除 ${item.name}`;
+        await refreshCloudBackups();
+      } else {
+        btnDel.disabled = false;
+        $("#cloudBackupMsg").textContent = `删除失败：${res?.error || "未知错误"}`;
+      }
+    });
+
+    actions.append(btnRestore, btnDel);
+    row.append(meta, actions);
+    listEl.appendChild(row);
+  }
+}
+
+async function refreshCloudBackups() {
+  const msgEl = $("#cloudBackupMsg");
+  if (msgEl) msgEl.textContent = "正在读取云端快照列表…";
+  const res = await ask("SYNC_BACKUP_LIST");
+  if (!res?.ok) {
+    if (msgEl) msgEl.textContent = `读取失败：${res?.error || "未知错误"}`;
+    return;
+  }
+  if (msgEl) msgEl.textContent = `当前协议：${res.provider === "s3" ? "S3" : "WebDAV"}，共 ${res.backups.length} 份快照。`;
+  renderCloudBackups(res.backups);
+}
+
 async function initSync() {
   syncConfig = await readSyncConfigUI();
   syncFieldsFromConfig(syncConfig);
   renderSyncStatus();
 
-  // 同步过程中配置会被 service worker 改（lastOkAt / lastError），跟着刷新
+  for (const btn of $$("#syncProviderSeg .seg-btn")) {
+    btn.addEventListener("click", () => {
+      setProviderUI(btn.dataset.provider);
+    });
+  }
+
   try {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== "local" || !changes["brf_sync"]) return;
@@ -992,22 +1289,18 @@ async function initSync() {
   }
 
   $("#btnSyncSave").addEventListener("click", async () => {
-    const url = $("#syncUrl").value.trim();
-    const user = $("#syncUser").value.trim();
-    const pass = $("#syncPass").value;
-    const dir = $("#syncDir").value.trim() || "bili-recommend-filter";
-    const enabled = $("#syncEnabled").checked;
+    const form = collectSyncForm();
     const btn = $("#btnSyncSave");
     btn.disabled = true;
-    renderSyncStatus("正在检查服务器…");
+    renderSyncStatus("正在检查权限与配置…");
     try {
-      // 权限申请必须在点击事件里同步发起（await 之后手势就失效了），所以先申请、再保存
-      const perm = await ensureSyncPermission(url);
+      const pattern = form.provider === "s3" ? s3OriginPattern(form.s3) : originPatternOf(form.url);
+      const perm = await ensureSyncPermission(pattern);
       if (!perm.ok) {
         renderSyncStatus(perm.message);
         return;
       }
-      const saved = await ask("SYNC_SAVE", { enabled, url, user, pass, dir });
+      const saved = await ask("SYNC_SAVE", form);
       if (!saved?.ok) {
         renderSyncStatus(saved?.error || "保存失败");
         return;
@@ -1020,16 +1313,16 @@ async function initSync() {
         return;
       }
       renderSyncStatus(`${test.message}${test.remoteRev ? `（云端版本 ${test.remoteRev}）` : ""}`);
-      if (enabled) {
+      if (form.enabled) {
         const res = await ask("SYNC_NOW", { reason: "save" });
         if (res?.ok) {
-          const next = await readSyncConfigUI();
-          syncConfig = next;
+          syncConfig = await readSyncConfigUI();
           renderSyncStatus(`已同步（云端版本 ${res.rev}）${res.appliedRemote ? "，并应用了云端改动" : ""}`);
         } else {
           renderSyncStatus(`同步失败：${res?.error || res?.skipped || "未知错误"}`);
         }
-      }    } finally {
+      }
+    } finally {
       btn.disabled = false;
     }
   });
@@ -1052,29 +1345,44 @@ async function initSync() {
   });
 
   $("#btnSyncReset").addEventListener("click", async () => {
-    const ok = confirm(
-      "重置本机的同步基线？\n\n只会清掉「上次同步到了什么」的记录，下一次同步会把云端和本机重新合并一次，不会删除数据。",
-    );
+    const ok = confirm("重置本机的同步基线？\n\n只会清掉「上次同步到了什么」的记录，下一次同步会把云端和本机重新合并一次，不会删除数据。");
     if (!ok) return;
     await ask("SYNC_RESET");
     syncConfig = await readSyncConfigUI();
     renderSyncStatus("基线已重置，下次同步会重新合并。");
   });
 
-  // 打开设置页时**不再**自动拉云端（以前的 pullOnOpen 已删）：自动同步只在浏览器
-  // 启动时跑一次（见 sw.js 的 onStartup），想立刻合并就点上面的「立即同步」。
-  // 如果以后要把它加回来，记得不能 await —— 服务器不可达时要等 20 秒超时，
-  // 会把设置页的首次渲染拖成空白页。
+  $("#btnCloudBackupRefresh")?.addEventListener("click", refreshCloudBackups);
+  $("#btnCloudBackupNow")?.addEventListener("click", async () => {
+    const btn = $("#btnCloudBackupNow");
+    btn.disabled = true;
+    $("#cloudBackupMsg").textContent = "正在创建云端快照…";
+    try {
+      const res = await ask("SYNC_BACKUP_NOW");
+      if (res?.ok) {
+        $("#cloudBackupMsg").textContent = `已备份快照：${res.name}`;
+        await refreshCloudBackups();
+      } else {
+        $("#cloudBackupMsg").textContent = `备份失败：${res?.error || "未知错误"}`;
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
 }
 
 async function init() {
   settings = await readSettings();
+  applyTheme(settings.theme || "auto");
   initTabs();
+  initSubTabs();
+  initTheme();
   initKeywords();
   initLists();
   initAdvanced();
   initVideo();
   initHome();
+  initSearch();
   initLog();
   await initSync();
   initExternalSync();

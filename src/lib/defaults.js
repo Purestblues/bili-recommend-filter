@@ -41,6 +41,8 @@ export const DEFAULT_SETTINGS = {
 
   // 卡片上悬浮快捷按钮
   quickButtons: true,
+  // 管理页主题："auto" | "light" | "dark"
+  theme: "auto",
   // 命中日志保留条数
   logLimit: 200,
 
@@ -84,6 +86,17 @@ export const DEFAULT_SETTINGS = {
       promo: false,
     },
   },
+
+  // ------------------------------------------------------------------
+  // 搜索页（search.bilibili.com）
+  search: {
+    // 总开关。默认开，关掉后搜索页完全不管
+    enabled: true,
+    // 隐藏搜索结果里的商业推广卡（cm.bilibili.com）和顶部品牌/活动推广横幅。默认开
+    hidePromo: true,
+    // 搜索页是否使用需要额外请求的指标（主要是 UP 投稿频率；标签关键词可直接用搜索接口自带的 tag）。默认关
+    remote: false,
+  },
 };
 
 export const HOME_CATEGORIES = [
@@ -118,8 +131,10 @@ export function normalizeSettings(raw) {
   s.likeRateMinView = Number(s.likeRateMinView) || 0;
   s.maxRemotePerPage = Number(s.maxRemotePerPage) || 0;
   s.logLimit = Number(s.logLimit) || DEFAULT_SETTINGS.logLimit;
+  s.theme = ["auto", "light", "dark"].includes(raw?.theme) ? raw.theme : "auto";
   s.video = normalizeVideo(raw?.video);
   s.home = normalizeHome(raw?.home);
+  s.search = normalizeSearch(raw?.search);
   s.version = 1;
   return s;
 }
@@ -145,6 +160,16 @@ function normalizeHome(raw) {
   };
   for (const k of Object.keys(d.hide)) out.hide[k] = hide[k] === true;
   return out;
+}
+
+/** 搜索页字段补齐：旧设置里没有 search，按默认开、隐藏推广、关闭额外请求处理 */
+function normalizeSearch(raw) {
+  const sc = raw && typeof raw === "object" ? raw : {};
+  return {
+    enabled: sc.enabled !== false,
+    hidePromo: sc.hidePromo !== false,
+    remote: sc.remote === true,
+  };
 }
 
 export function normalizeRule(r) {

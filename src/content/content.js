@@ -23,11 +23,14 @@
   ];
 
   // 主站首页。B 站会在客户端把地址改写成 /index.html（实测滚动后会做一次导航），
-  // 所以三种形态都算首页；番剧页、搜索页、空间页都不在范围内。
+  // 所以三种形态都算首页；必须限定 hostname，否则 search.bilibili.com/ 根路径会被误判成首页。
   const isHomePage = () => {
+    if (location.hostname !== "www.bilibili.com") return false;
     const p = location.pathname;
     return p === "/" || p === "" || p === "/index.html" || p === "/index.html/";
   };
+
+  const isSearchPage = () => location.hostname === "search.bilibili.com";
 
   const state = {
     settings: null,
@@ -65,11 +68,12 @@
   const newPageToken = () => `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   let pageToken = newPageToken();
 
-  /** 当前页面是否真的应该执行过滤：首页开关关闭时首页完全不接管 */
+  /** 当前页面是否真的应该执行过滤：首页或搜索页开关关闭时对应页面完全不接管 */
   function isActiveOnPage() {
     const s = state.settings;
     if (!s || !s.enabled || state.paused) return false;
     if (isHomePage() && s.home?.enabled === false) return false;
+    if (isSearchPage() && s.search?.enabled === false) return false;
     return true;
   }
 
@@ -120,8 +124,9 @@
     return "";
   }
 
-  /** 播放/列表页。当前 UP 豁免只在这两类页面上生效，首页不参与 */
+  /** 播放/列表页。当前 UP 豁免只在这两类页面上生效，首页与搜索页不参与 */
   function isPlaybackPage() {
+    if (location.hostname !== "www.bilibili.com") return false;
     const p = location.pathname;
     return p.startsWith("/video/") || p.startsWith("/list/");
   }
@@ -252,6 +257,7 @@
     const s = state.settings;
     if (!s || !s.remoteEnabled) return;
     if (isHomePage() && s.home?.remote !== true) return;
+    if (isSearchPage() && s.search?.remote !== true) return;
     state.fingerprintSent = true;
     const fp = buildFingerprint();
     if (fp) ask("SET_FINGERPRINT", { value: fp });
@@ -412,7 +418,7 @@
   }
 
   /**
-   * 主站首页的列表容器。
+   * 网格页（主站首页 / 搜索页）的列表容器。
    *
    * 不能用 class 名认（播放页那套 RECO_ROOTS 在首页一个都不匹配，B 站改版后更不可靠），
    * 改用结构事实：同一列表里的卡片，向上一路长得一模一样。按祖先链签名分组 →
@@ -421,10 +427,10 @@
    * 代价控制：每个 anchor 只读 6 层标签和 class，不做子树遍历。
    * （全页 querySelectorAll 在这台机器上能直接把主线程卡死，见 AGENTS.md 性能红线。）
    */
-  function learnHomeRoot() {
-    if (listRoot && listRoot.isConnected && bvidsIn(listRoot).size >= 3) return listRoot;
+  function learnGridRoot(minCount = 3) {
+    if (listRoot && listRoot.isConnected && bvidsIn(listRoot).size >= minCount) return listRoot;
     const anchors = [...document.querySelectorAll('a[href*="/video/BV"]')].slice(0, 300);
-    if (anchors.length < 4) return null;
+    if (anchors.length < Math.max(2, minCount)) return null;
     const groups = new Map();
     for (const a of anchors) {
       const s = chainSig(a);
@@ -433,7 +439,7 @@
     }
     let best = null;
     for (const arr of groups.values()) if (!best || arr.length > best.length) best = arr;
-    if (!best || best.length < 3) return null;
+    if (!best || best.length < minCount) return null;
 
     let common = ancestorChain(best[0]);
     for (const a of best.slice(1, 10)) {
@@ -445,9 +451,11 @@
     }
     const root = common[common.length - 1];
     if (!root || root === document.body || root === document.documentElement) return null;
-    if (root.querySelectorAll('a[href*="/video/BV"]').length < 3) return null;
+    if (root.querySelectorAll('a[href*="/video/BV"]').length < minCount) return null;
     return root;
   }
+
+  const learnHomeRoot = () => learnGridRoot(3);
 
   /**
    * 命中之后到底藏哪个节点。
@@ -546,10 +554,18 @@
     const engine = state.engine;
     const text = cardText(card);
 
+    // 优先 info--author（搜索页 info--owner 会把「UP名 · 2024年8月22日」日期拼进来）
     const nameEl = card.querySelector(
-      '[class*="up-name"] [class*="name"], [class*="upname"] [class*="name"], .name, [class*="author"]',
+      '[class*="info--author"], [class*="up-name"] [class*="name"], [class*="upname"] [class*="name"], .name, [class*="author"]',
     );
     const ownerName = (nameEl?.textContent || "").trim().slice(0, 60);
+
+    let ownerMid = "";
+    const spaceLink = card.querySelector('a[href*="space.bilibili.com/"]');
+    if (spaceLink) {
+      const m = String(spaceLink.getAttribute("href") || "").match(/space\.bilibili\.com\/(\d+)/);
+      if (m) ownerMid = m[1];
+    }
 
     // 标题不能照搬播放页的 querySelector('[class*="title"]')。
     // 主站首页的卡片里，第一个「class 带 title」的元素是 span.no-interest-title，
@@ -587,7 +603,7 @@
       reply: null,
       pubdate: null,
       ownerName,
-      ownerMid: "",
+      ownerMid,
       tname: "",
       tags: null,
       source: "dom",
@@ -623,10 +639,10 @@
     };
 
     // 1) 已知列表容器：它就是权威的卡片集合（页头广告等不在其中，自动排除）。
-    //    首页不走 recScope（首页网格外面还有别的模块），播放页要往上带一层，
+    //    首页和搜索页不走 recScope（网格外面还有别的模块），播放页要往上带一层，
     //    否则包在 .next-play 里的第一张卡永远不进候选。
     if (listRoot && listRoot.isConnected) {
-      const scope = isHomePage() ? listRoot : recScope(listRoot);
+      const scope = isHomePage() || isSearchPage() ? listRoot : recScope(listRoot);
       if (pushAnchors(scope) > 0) {
         const list = dedupeByCard(out);
         learnListRoot(list);
@@ -634,25 +650,28 @@
       }
     }
 
-    // 2) 知道推荐区容器：直接用
-    for (const sel of RECO_ROOTS) {
-      let roots;
-      try {
-        roots = document.querySelectorAll(sel);
-      } catch {
-        continue;
-      }
-      for (const root of roots) pushAnchors(root);
-      if (out.length) {
-        const list = dedupeByCard(out);
-        learnListRoot(list);
-        return list;
+    // 2) 知道推荐区容器：直接用（仅播放页，搜索页与首页走网格探测）
+    if (!isSearchPage()) {
+      for (const sel of RECO_ROOTS) {
+        let roots;
+        try {
+          roots = document.querySelectorAll(sel);
+        } catch {
+          continue;
+        }
+        for (const root of roots) pushAnchors(root);
+        if (out.length) {
+          const list = dedupeByCard(out);
+          learnListRoot(list);
+          return list;
+        }
       }
     }
 
-    // 3) 主站首页：列表容器靠结构推出来（卡片长得一样），不依赖 class 名
-    if (isHomePage()) {
-      const root = learnHomeRoot();
+    // 3) 主站首页 / 搜索页：列表容器靠结构推出来（卡片长得一样），不依赖 class 名
+    if (isHomePage() || isSearchPage()) {
+      let root = learnGridRoot(isSearchPage() ? 2 : 3);
+      if (!root && isSearchPage()) root = document.querySelector(".video-list, .search-all-list");
       if (root) {
         if (!listRoot || !listRoot.isConnected) listRoot = root;
         if (pushAnchors(root) > 0) {
@@ -735,7 +754,10 @@
 
     if (needs.tags) {
       const k = key("tag", item.bvid);
-      if (state.remoteCache.has(k)) {
+      if (Array.isArray(item.tags)) {
+        // 搜索接口自带标签，零请求直接用
+        remote.tags = { status: "ok", value: item.tags };
+      } else if (state.remoteCache.has(k)) {
         remote.tags = state.remoteCache.get(k);
       } else if (budgetLeft() <= 0) {
         remote.tags = { status: "skip", reason: "本页远程请求预算已用完" };
@@ -799,6 +821,13 @@
 
   async function processCard(card, bvid, exemptOwner) {
     if (!card || !card.isConnected) return;
+    // Vue 翻页时会复用旧卡片 DOM 渲染新 bvid：立刻清掉旧的完成与隐藏标记，防止新视频被误藏
+    if (card.dataset.brfBvid && card.dataset.brfBvid !== bvid) {
+      card.dataset.brfDone = "0";
+      card.classList.remove("brf-hidden", "brf-pending");
+      const wrap = collapseTarget(card);
+      if (wrap && wrap !== card) wrap.classList.remove("brf-hidden", "brf-pending");
+    }
     if (card.dataset.brfBvid === bvid && card.dataset.brfDone === "1") return;
     // 并发护栏：MutationObserver 可能在判定途中反复触发 scan，同一张卡只能有一个判定在跑
     if (card.__brfBusy) return;
@@ -849,11 +878,15 @@
     }
 
     const { ctx: preparedCtx, needs } = getPreparedCtx(settings, engine);
-    // 主站的远程指标默认关（settings.home.remote），要用得自己打开；播放页行为不变
+    // 主站与搜索页的远程指标默认关（home.remote / search.remote），要用得自己打开；播放页行为不变
     const homeNow = isHomePage();
-    const remoteAllowed = settings.remoteEnabled && (!homeNow || settings.home?.remote === true);
+    const searchNow = isSearchPage();
+    const remoteAllowed =
+      settings.remoteEnabled &&
+      (!homeNow || settings.home?.remote === true) &&
+      (!searchNow || settings.search?.remote === true);
     const useRemote = remoteAllowed && (needs.tags || needs.up);
-    const evalCtx = { ...preparedCtx, now: Date.now(), remote: {} };
+    const evalCtx = { ...preparedCtx, remoteEnabled: remoteAllowed, now: Date.now(), remote: {} };
     let res = engine.evaluate(item, evalCtx);
 
     // 本地规则已经能定案 → 不发任何远程请求
@@ -863,8 +896,8 @@
     }
 
     if (res.decision === "pending" && useRemote) {
-      // 主站：不在视口附近就先不算，也不标成已完成，滚到时再扫一次
-      if (homeNow && !nearViewport(card)) {
+      // 主站 / 搜索页：不在视口附近就先不算，也不标成已完成，滚到时再扫一次
+      if ((homeNow || searchNow) && !nearViewport(card)) {
         state.deferredRemote++;
         return;
       }
@@ -874,7 +907,7 @@
         card.classList.remove("brf-pending");
         return;
       }
-      res = engine.evaluate(item, { ...preparedCtx, now: Date.now(), remote });
+      res = engine.evaluate(item, { ...preparedCtx, remoteEnabled: remoteAllowed, now: Date.now(), remote });
       card.classList.remove("brf-pending");
     }
 
@@ -1334,12 +1367,12 @@
 
   /**
    * 按设置对齐推广卡：该藏的藏、该恢复的恢复（关掉开关不用刷新页面）。
-   * 只在播放页 / 列表页跑：首页有自己的类别开关（applyCategoryToggles）。
+   * 只在播放页 / 列表页跑：首页有自己的类别开关（applyCategoryToggles），搜索页走 applySearchPromoFilter。
    */
   function applyPromoFilter() {
     const s = state.settings;
     if (!s || s.enabled === false) return 0;
-    if (isHomePage()) return 0;
+    if (!isPlaybackPage()) return 0;
     const want = !s.video || s.video.hidePromo !== false;
 
     if (!promoDirty && lastPromoWant === want) {
@@ -1377,6 +1410,147 @@
         log("隐藏推广卡", reason, String(el.className || "").slice(0, 40));
       }
       // 无论是新藏还是已记录，都补一次类（框架 patch 可能把 class 重写掉）
+      el.classList.add("brf-hidden");
+      n++;
+    }
+    promoDirty = false;
+    lastPromoWant = want;
+    state.promoCount = n;
+    return n;
+  }
+
+  // ------------------------------------------------ 搜索页商业推广与广告
+  //
+  // 实测（2026-12）search.bilibili.com/all?keyword=python：
+  //   1) 网格里的推广卡：在 div.video-list.row 里与普通视频卡同级，无 /video/BV 链接，
+  //      链接指向 //cm.bilibili.com/cm/api/fees/pc/sync/v2?...，带 .bili-video-card__stats--ad
+  //      和 .ad-feedback-entry。
+  //   2) 顶部品牌广告与活动/课程推广横幅：.brand-ad-list、.activity-game-list。
+  // 护栏：包含普通视频、番剧、分页器或位于导航栏内的节点一律不碰。
+
+  const SEARCH_GRID_AD_SEL =
+    '[href*="cm.bilibili.com"], [data-href*="cm.bilibili.com"], [data-url*="cm.bilibili.com"], [data-click-url*="cm.bilibili.com"], .bili-video-card__stats--ad, .ad-feedback-entry, [class*="ad-report"], [class*="ad-floor"], [class*="advert"]';
+  const SEARCH_BANNER_SEL =
+    '.brand-ad-list, .activity-game-list, [class*="brand-ad"], [class*="ad-report"], [class*="ad-floor"], [class*="advert"]';
+
+  function searchPromoTargets() {
+    const found = new Map();
+    const promo = state.promo;
+
+    // 1) 视频网格内混入的无 bvid 商业推广卡
+    const gridRoot = listRoot && listRoot.isConnected ? listRoot : document.querySelector(".video-list");
+    if (gridRoot && gridRoot.isConnected) {
+      for (const unit of cardUnits(gridRoot)) {
+        if (!unit || !unit.isConnected) continue;
+        if (unit.closest && unit.closest(HEADER_SEL)) continue;
+        if (unit.querySelector('a[href*="/video/BV"]')) continue;
+        let reason = "";
+        if (unit.querySelector(SEARCH_GRID_AD_SEL)) {
+          reason = "搜索网格商业推广卡";
+        } else {
+          const bk = badgeKind(unit);
+          if (bk === "ad" || bk === "promo") reason = bk === "ad" ? "搜索网格广告卡" : "搜索网格推广卡";
+        }
+        if (reason && !found.has(unit)) found.set(unit, reason);
+      }
+    }
+
+    // 2) 顶部品牌广告与活动/课程推广横幅
+    const pageRoot =
+      document.querySelector(".search-page-wrapper, .search-page, #i_cecream") || document.body;
+    if (pageRoot) {
+      const hasRealContent = (el) => {
+        if (state.promoHidden.has(el)) return true;
+        if (el.children.length === 0 && !String(el.textContent || "").trim()) return false;
+        try {
+          const r = el.getBoundingClientRect();
+          if (r.height > 0) return true;
+        } catch {
+          /* ignore */
+        }
+        return String(el.textContent || "").trim().length > 0;
+      };
+      const isProtectedBanner = (el, explicitAd) => {
+        if (!el || el === document.body || el === document.documentElement) return true;
+        if (el.closest && el.closest(HEADER_SEL)) return true;
+        if (el.querySelector(HEADER_SEL)) return true;
+        if (el.querySelector('a[href*="/video/BV"], a[href*="/bangumi/play/"]')) return true;
+        if (el.querySelector('.vui_pagenation, .pagenation, [class*="pagenation"], [class*="pagination"]')) return true;
+        if (!explicitAd && el.querySelector('a[href*="space.bilibili.com"], .user-list, .media-list')) return true;
+        return false;
+      };
+
+      for (const el of pageRoot.querySelectorAll(SEARCH_BANNER_SEL)) {
+        if (!el.isConnected) continue;
+        // 若已经在某个视频网格卡片内，交给上面的网格分支处理
+        if (gridRoot && gridRoot.contains(el)) continue;
+        if (isProtectedBanner(el, true)) continue;
+        if (!hasRealContent(el)) continue;
+        if (!found.has(el)) found.set(el, "搜索页广告/推广横幅");
+      }
+
+      for (const el of pageRoot.querySelectorAll(".search-all-list")) {
+        if (!el.isConnected || found.has(el)) continue;
+        if (gridRoot && (el === gridRoot || el.contains(gridRoot) || gridRoot.contains(el))) continue;
+        if (isProtectedBanner(el, false)) continue;
+        if (!hasRealContent(el)) continue;
+        let reason = "";
+        if (el.querySelector('[href*="cm.bilibili.com"], [data-href*="cm.bilibili.com"]')) {
+          reason = "搜索页商业推广块";
+        } else if (promo) {
+          for (const a of el.querySelectorAll("a[href]")) {
+            const sig = promo.promoLinkSignal(a.getAttribute("href"));
+            if (sig) {
+              reason = sig;
+              break;
+            }
+          }
+        }
+        if (reason) found.set(el, reason);
+      }
+    }
+
+    const list = [...found.entries()];
+    return new Map(list.filter(([el]) => !list.some(([other]) => other !== el && other.contains(el))));
+  }
+
+  function applySearchPromoFilter() {
+    const s = state.settings;
+    if (!s || s.enabled === false || !isSearchPage()) return 0;
+    const want = !s.search || s.search.hidePromo !== false;
+
+    if (!promoDirty && lastPromoWant === want) {
+      let allAlive = true;
+      for (const el of state.promoHidden.keys()) {
+        if (!el || !el.isConnected) {
+          allAlive = false;
+          break;
+        }
+        if (!el.classList.contains("brf-hidden")) el.classList.add("brf-hidden");
+      }
+      if (allAlive) return state.promoCount;
+    }
+
+    const targets = want ? searchPromoTargets() : new Map();
+
+    for (const el of [...state.promoHidden.keys()]) {
+      if (!targets.has(el) || !el.isConnected) {
+        if (el && el.classList) {
+          el.classList.remove("brf-hidden");
+          if (el.dataset) delete el.dataset.brfPromo;
+        }
+        state.promoHidden.delete(el);
+      }
+    }
+
+    let n = 0;
+    for (const [el, reason] of targets) {
+      if (!el || !el.isConnected) continue;
+      if (!state.promoHidden.has(el)) {
+        if (el.dataset) el.dataset.brfPromo = "1";
+        state.promoHidden.set(el, { reason });
+        log("隐藏搜索推广", reason, String(el.className || "").slice(0, 40));
+      }
       el.classList.add("brf-hidden");
       n++;
     }
@@ -1447,7 +1621,8 @@
     // 元数据补齐过的卡片退回未判状态（见 applyPendingRejudge）
     applyPendingRejudge(candidates);
     // 推广卡没有 bvid，不进候选；放在 collectCandidates 之后是为了用上刚学到的 listRoot
-    if (!isHomePage()) applyPromoFilter();
+    if (isPlaybackPage()) applyPromoFilter();
+    else if (isSearchPage()) applySearchPromoFilter();
     // 全部被摘掉后 candidates 会变 0，这时保留上一次的数值，避免 popup 显示「推荐条数 0」
     if (candidates.length) state.scanned = candidates.length;
     const exemptOwner = isPlaybackPage() ? pageOwner() : null;
@@ -1747,6 +1922,9 @@
     let desired = null;
     if (isHomePage()) {
       desired = listRoot && listRoot.isConnected ? listRoot : document.documentElement;
+    } else if (isSearchPage()) {
+      // 搜索页翻页 / 切标签时 Vue 可能替换整个 .video-list，所以监听外层容器
+      desired = document.querySelector(".search-page-wrapper, #i_cecream") || document.documentElement;
     } else {
       const ps = promoScope();
       if (ps && ps.isConnected) desired = ps;
@@ -1798,42 +1976,89 @@
     "reply",
     "pubdate",
     "tname",
+    "tags",
   ];
+
+  /** 内联兜底：state.engine 尚未加载完时也能把搜索页标题与时长解析正确 */
+  function fallbackCleanTitle(title, isSearchShape) {
+    const s = String(title ?? "");
+    if (!s) return "";
+    if (!isSearchShape && !/<\/?em\b/i.test(s)) return s;
+    return s
+      .replace(/<\/?em(?:\s+[^>]*)?>/gi, "")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&amp;/g, "&");
+  }
+
+  function fallbackParseDuration(v) {
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string") {
+      const s = v.trim();
+      if (!/^\d+:\d{2}(?::\d{2})?$/.test(s)) return null;
+      const parts = s.split(":").map((p) => parseInt(p, 10));
+      if (parts.some((n) => !Number.isFinite(n))) return null;
+      return parts.reduce((acc, n) => acc * 60 + n, 0);
+    }
+    return null;
+  }
 
   /**
    * 把一批原始条目并进 state.related。
-   * 同一 bvid 可能来自多个数据源（SSR related / 接口 related / 合集列表），
+   * 同一 bvid 可能来自多个数据源（SSR related / __pinia / 接口），
    * 各源字段完整度不同，所以是「合并」而不是「覆盖」：空字段不盖掉已有的值。
    */
   function ingestRelated(items, bvid) {
     if (!Array.isArray(items) || !items.length) return;
+    const now = Date.now();
     const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
     // 这批数据让哪些卡片「之前判过但现在有更好的依据」——它们必须重判
     const dirty = new Set();
     for (const raw of items) {
       if (!raw || !raw.bvid) continue;
-      const incoming = {
-        bvid: raw.bvid,
-        aid: raw.aid ?? null,
-        title: raw.title || "",
-        duration: num(raw.duration),
-        view: num(raw.stat?.view),
-        like: num(raw.stat?.like),
-        coin: num(raw.stat?.coin),
-        favorite: num(raw.stat?.favorite),
-        reply: num(raw.stat?.reply),
-        pubdate: num(raw.pubdate),
-        ownerName: raw.owner?.name || raw.author || "",
-        ownerMid: raw.owner?.mid ?? raw.mid ?? "",
-        tname: raw.tname || "",
-        tags: Array.isArray(raw.tags) ? raw.tags.map((t) => t.tag_name ?? t) : null,
-        source: "api",
-      };
+      let incoming;
+      if (state.engine?.itemFromRelated) {
+        incoming = state.engine.itemFromRelated(raw);
+      } else {
+        const isSearchRaw = raw.type === "video" || typeof raw.play === "number" || typeof raw.arcurl === "string";
+        let tags = null;
+        if (Array.isArray(raw.tags)) {
+          tags = raw.tags.map((t) => t.tag_name ?? t);
+        } else if (typeof raw.tag === "string" && raw.tag.trim()) {
+          const parsed = raw.tag
+            .split(/[,，]/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          tags = parsed.length ? parsed : null;
+        }
+        incoming = {
+          bvid: raw.bvid,
+          aid: raw.aid ?? null,
+          title: fallbackCleanTitle(raw.title || "", isSearchRaw),
+          duration: fallbackParseDuration(raw.duration),
+          view: num(raw.stat?.view) ?? num(raw.play),
+          like: num(raw.stat?.like) ?? num(raw.like),
+          coin: num(raw.stat?.coin) ?? num(raw.coin),
+          favorite: num(raw.stat?.favorite) ?? num(raw.favorites),
+          reply: num(raw.stat?.reply) ?? num(raw.review),
+          pubdate: num(raw.pubdate),
+          ownerName: raw.owner?.name || raw.author || "",
+          ownerMid: raw.owner?.mid ?? raw.mid ?? "",
+          tname: raw.tname || raw.tnamev2 || raw.typename || "",
+          tags,
+          source: "api",
+        };
+      }
+      if (!incoming) continue;
+      incoming._at = now;
       const old = state.related.get(incoming.bvid);
       if (old) {
         // 合并：只补空值，不覆盖已有数据
         let filled = false;
         for (const k of Object.keys(incoming)) {
+          if (k === "_at") continue;
           const cur = old[k];
           const empty = cur == null || cur === "" || (Array.isArray(cur) && !cur.length);
           if (empty && incoming[k] != null && incoming[k] !== "") {
@@ -1841,6 +2066,7 @@
             if (DECISIVE_FIELDS.includes(k)) filled = true;
           }
         }
+        old._at = now;
         if (filled) dirty.add(incoming.bvid);
       } else {
         state.related.set(incoming.bvid, incoming);
@@ -1849,7 +2075,7 @@
       }
     }
     if (dirty.size) {
-      state.relatedAt = Date.now();
+      state.relatedAt = now;
       for (const b of dirty) state.rejudge.add(b);
       // 数据一到就立刻重判，别让卡片先露脸
       scheduleScan(0);
@@ -1971,16 +2197,32 @@
       }
     }, 2500);
 
-    // SPA 内部跳转
+    // SPA 内部跳转（翻页、切标签、换视频）
     let lastHref = location.href;
-    setInterval(() => {
+    function onRouteChange() {
       if (location.href === lastHref) return;
       lastHref = location.href;
       notifyPageLeave(pageToken);
       pageToken = newPageToken();
       state.gen++;
       state.pageBvid = currentPageBvid();
-      state.related.clear();
+      // 先恢复旧页节点，防止 Vue 复用旧卡片 / wrapper 时把新页内容留在隐藏态
+      restoreAll();
+      if (isSearchPage()) {
+        // 搜索页点第 2 页时，新页接口可能在轮询检测到 href 变化之前就已返回，
+        // 这里保留 5 秒内刚入库的条目，避免把刚到的第 2 页元数据误清空。
+        const cutoff = Date.now() - 5000;
+        const kept = new Map();
+        for (const [b, item] of state.related) {
+          if ((item._at || 0) >= cutoff) kept.set(b, item);
+        }
+        state.related = kept;
+        state.rejudge.clear();
+        for (const b of kept.keys()) state.rejudge.add(b);
+      } else {
+        state.related.clear();
+        state.rejudge.clear();
+      }
       state.remoteCache.clear();
       state.remoteUsed = 0;
       state.filtered.clear();
@@ -1997,12 +2239,13 @@
       state.exempted.clear();
       listRoot = null; // 新页面的列表容器可能换了
       state.relatedAt = 0;
-      state.rejudge.clear();
       hideToolbar(true); // 换页了，强制收起
       syncObserverTarget(true);
       ensureRelated();
       scheduleScan(300);
-    }, 1000);
+    }
+    window.addEventListener("popstate", onRouteChange);
+    setInterval(onRouteChange, 1000);
 
     // popup 询问当前页状态
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -2016,6 +2259,7 @@
           lastScanCost: state.lastScanCost ?? null,
           hasRelated: state.related.size > 0,
           isHome: isHomePage(),
+          isSearch: isSearchPage(),
           categoriesHidden: state.catCount || 0,
           promoHidden: state.promoCount || 0,
           deferredRemote: state.deferredRemote || 0,
@@ -2044,12 +2288,16 @@
           sendResponse({ error: "引擎或设置未就绪" });
           return true;
         }
+        const remoteAllowed =
+          settings.remoteEnabled &&
+          (!isHomePage() || settings.home?.remote === true) &&
+          (!isSearchPage() || settings.search?.remote === true);
         const baseCtx = {
           rules: settings.rules,
           whitelist: settings.whitelist,
           blockedUps: settings.blockedUps,
           likeRateMinView: settings.likeRateMinView,
-          remoteEnabled: settings.remoteEnabled,
+          remoteEnabled: remoteAllowed,
           now: Date.now(),
         };
         const out = [];
@@ -2087,6 +2335,7 @@
             exempt,
             effective: exempt ? "exempt" : res.decision,
             hiddenByUs: card ? card.classList.contains("brf-hidden") : null,
+            tagsCount: Array.isArray(item.tags) ? item.tags.length : null,
             titleCharCount: (item.title || "").length,
             kwRuleId: kwRule ? kwRule.id : null,
             kwCount: words.length,
@@ -2153,7 +2402,7 @@
           // 推广卡扫描范围：它一旦算错成整页，就可能把导航栏当广告卡藏掉
           roots: {
             listRoot: describeEl(listRoot),
-            promoScope: describeEl(isHomePage() ? null : promoScope()),
+            promoScope: describeEl(isPlaybackPage() ? promoScope() : null),
             promoHidden: [...state.promoHidden.keys()].map(describeEl),
           },
           rows,

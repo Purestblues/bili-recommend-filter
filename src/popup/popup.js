@@ -30,6 +30,7 @@ function pageKind(url) {
   const u = String(url || "");
   if (/^https:\/\/www\.bilibili\.com\/(video|list)\//.test(u)) return "video";
   if (/^https:\/\/www\.bilibili\.com\/(index\.html)?([?#]|$)/.test(u)) return "home";
+  if (/^https:\/\/search\.bilibili\.com(\/|$)/.test(u)) return "search";
   return "";
 }
 
@@ -57,7 +58,7 @@ async function render() {
   line.classList.remove("warn");
 
   if (!tab || !pageKind(tab.url)) {
-    line.textContent = "当前不是 B 站播放页或首页，过滤不会生效。";
+    line.textContent = "当前不是 B 站播放页、首页或搜索页，过滤不会生效。";
     line.classList.add("warn");
     $("mScanned").textContent = "–";
     $("mFiltered").textContent = "–";
@@ -86,6 +87,15 @@ async function render() {
       const cats = state.categoriesHidden || 0;
       const base = state.scanned ? "已接管首页推荐流" : "等待首页推荐加载…（可用「重新扫描」）";
       line.textContent = cats ? `${base}（另按类别隐藏 ${cats} 张）` : base + "。";
+    } else if (kind === "search") {
+      if (settings.search?.enabled === false) {
+        line.textContent = "搜索页过滤已关闭（可在设置 → 搜索页开启）。";
+        line.classList.add("warn");
+      } else {
+        const promo = state.promoHidden || 0;
+        const base = state.scanned ? "已接管搜索结果页" : "等待搜索结果加载…（可用「重新扫描」）";
+        line.textContent = promo ? `${base}（另隐藏 ${promo} 个推广/广告）` : base + "。";
+      }
     } else {
       const base = state.hasRelated
         ? "已接管本页右侧推荐区。"

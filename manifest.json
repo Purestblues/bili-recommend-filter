@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "B站推荐过滤 · Bili Recommend Filter",
-  "version": "0.5.1",
-  "description": "按时长、播放量、点赞率、标题/UP/标签关键词、UP主投稿频率过滤 B 站播放页右侧推荐与首页推荐流，支持 WebDAV 多机同步。",
+  "version": "0.6.0",
+  "description": "按时长、播放量、点赞率、标题/UP/标签关键词、UP主投稿频率过滤 B 站播放页右侧推荐、首页推荐流与搜索结果，支持 WebDAV / S3 多端云同步。",
   "minimum_chrome_version": "111",
   "permissions": [
     "storage",
@@ -45,7 +45,8 @@
         "https://www.bilibili.com/list/*",
         "https://www.bilibili.com/",
         "https://www.bilibili.com/?*",
-        "https://www.bilibili.com/index.html"
+        "https://www.bilibili.com/index.html",
+        "https://search.bilibili.com/*"
       ],
       "js": [
         "src/content/inject.js"
@@ -59,7 +60,8 @@
         "https://www.bilibili.com/list/*",
         "https://www.bilibili.com/",
         "https://www.bilibili.com/?*",
-        "https://www.bilibili.com/index.html"
+        "https://www.bilibili.com/index.html",
+        "https://search.bilibili.com/*"
       ],
       "js": [
         "src/content/content.js"
@@ -78,7 +80,8 @@
         "src/lib/promo.js"
       ],
       "matches": [
-        "https://www.bilibili.com/*"
+        "https://www.bilibili.com/*",
+        "https://search.bilibili.com/*"
       ]
     }
   ],

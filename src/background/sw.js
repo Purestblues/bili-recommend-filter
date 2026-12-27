@@ -21,10 +21,15 @@ import { reconcilePayload, payloadView, emptyPayload } from "../lib/sync.js";
 import {
   readSyncConfig,
   publicConfig,
+  exportableSyncAccount,
   syncNow,
   syncOnStart,
   testConnection,
   resetSyncState,
+  listCloudBackups,
+  createCloudBackup,
+  restoreCloudBackup,
+  deleteCloudBackup,
 } from "./dav-sync.js";
 
 const UA =
@@ -548,23 +553,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case "APPLY_PRESET":
           sendResponse(await applyPreset(msg.presetId, msg.rules || []));
           return;
-        // ------------------------------------------------------- WebDAV 同步
+        // ------------------------------------------------------- 云同步与快照
         case "SYNC_GET":
           sendResponse({ config: publicConfig(await readSyncConfig()) });
+          return;
+        case "SYNC_EXPORT_ACCOUNT":
+          sendResponse({ ok: true, account: exportableSyncAccount(await readSyncConfig()) });
           return;
         case "SYNC_SAVE": {
           const cur = await readSyncConfig();
           const patch = {};
-          for (const k of ["enabled", "url", "user", "pass", "dir"]) {
+          for (const k of ["enabled", "provider", "syncPrefs", "url", "user", "pass", "dir"]) {
             if (msg[k] !== undefined) patch[k] = msg[k];
           }
-          // 换了服务器/账号 → 旧的合并基线作废，避免把另一台服务器的数据混进来
-          const changedTarget =
+          if (msg.s3 && typeof msg.s3 === "object") {
+            patch.s3 = { ...cur.s3, ...msg.s3 };
+          }
+          const nextProvider = patch.provider !== undefined ? (patch.provider === "s3" ? "s3" : "webdav") : cur.provider;
+          const nextS3 = patch.s3 || cur.s3;
+          const changedProvider = nextProvider !== cur.provider;
+          const changedDavTarget =
             (patch.url !== undefined && patch.url !== cur.url) ||
             (patch.dir !== undefined && patch.dir !== cur.dir) ||
             (patch.user !== undefined && patch.user !== cur.user);
+          const changedS3Target =
+            nextS3.endpoint !== cur.s3.endpoint ||
+            nextS3.bucket !== cur.s3.bucket ||
+            nextS3.prefix !== cur.s3.prefix ||
+            nextS3.accessKeyId !== cur.s3.accessKeyId ||
+            (nextS3.pathStyle !== false) !== (cur.s3.pathStyle !== false);
+          // 换了协议或当前协议的服务器/桶/账号 → 旧合并基线作废，避免混入另一端数据
+          const changedTarget =
+            changedProvider || (nextProvider === "s3" ? changedS3Target : changedDavTarget);
           if (changedTarget) Object.assign(patch, { payload: null, lastOkAt: 0, lastRev: 0, lastError: "" });
-          await chrome.storage.local.set({ brf_sync: { ...cur, ...patch } });
+          await chrome.storage.local.set({ brf_sync: { ...cur, ...patch, provider: nextProvider, s3: nextS3 } });
           sendResponse({ ok: true, config: publicConfig(await readSyncConfig()), baselineReset: changedTarget });
           return;
         }
@@ -576,6 +598,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         case "SYNC_RESET":
           sendResponse(await resetSyncState());
+          return;
+        case "SYNC_BACKUP_LIST":
+          sendResponse(await listCloudBackups());
+          return;
+        case "SYNC_BACKUP_NOW":
+          sendResponse(await createCloudBackup());
+          return;
+        case "SYNC_BACKUP_RESTORE":
+          sendResponse(await restoreCloudBackup(msg.name));
+          return;
+        case "SYNC_BACKUP_DELETE":
+          sendResponse(await deleteCloudBackup(msg.name));
           return;
         default:
           sendResponse(null);
