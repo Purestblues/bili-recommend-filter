@@ -212,3 +212,11 @@ footer {
 .dot {
   color: #d1d5db;
 }
+
+.update-link {
+  margin-left: auto;
+  color: #527ce6;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

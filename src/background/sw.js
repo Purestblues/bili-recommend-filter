@@ -31,6 +31,16 @@ import {
   restoreCloudBackup,
   deleteCloudBackup,
 } from "./dav-sync.js";
+import {
+  UPDATE_ALARM_NAME,
+  ensureUpdateAlarm,
+  getUpdateInfo,
+  checkForUpdates,
+  ignoreUpdateVersion,
+  clearIgnoredUpdate,
+  syncUpdateBadge,
+  readUpdateState,
+} from "./update-checker.js";
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -611,6 +621,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case "SYNC_BACKUP_DELETE":
           sendResponse(await deleteCloudBackup(msg.name));
           return;
+        // ------------------------------------------------------- 自动检测更新
+        case "UPDATE_GET":
+          sendResponse(await getUpdateInfo());
+          return;
+        case "UPDATE_CHECK":
+          sendResponse(await checkForUpdates({ manual: true }));
+          return;
+        case "UPDATE_IGNORE":
+          sendResponse(await ignoreUpdateVersion(msg.version));
+          return;
+        case "UPDATE_UNIGNORE":
+          sendResponse(await clearIgnoredUpdate());
+          return;
         default:
           sendResponse(null);
       }
@@ -627,6 +650,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.runtime.onInstalled.addListener(async () => {
   const got = await chrome.storage.local.get("brf_settings");
   if (!got?.brf_settings) await writeSettings(normalizeSettings(null));
+  await ensureUpdateAlarm();
+  await syncUpdateBadge(await readUpdateState());
   console.log("[BRF] 已安装");
 });
 
@@ -638,4 +663,19 @@ chrome.runtime.onInstalled.addListener(async () => {
 // 用户主动触发的两条路：设置页的「立即同步」按钮，和「保存并测试」后的那一次。
 chrome.runtime.onStartup.addListener(() => {
   syncOnStart("startup");
+  ensureUpdateAlarm();
+  checkForUpdates({ manual: false });
+});
+
+chrome.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm?.name === UPDATE_ALARM_NAME) {
+    checkForUpdates({ manual: false });
+  }
+});
+
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area !== "local" || !changes.brf_settings) return;
+  const nextAuto = changes.brf_settings.newValue?.autoCheckUpdate;
+  if (nextAuto !== false) ensureUpdateAlarm();
+  readUpdateState().then((st) => syncUpdateBadge(st));
 });

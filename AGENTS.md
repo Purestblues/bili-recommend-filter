@@ -23,6 +23,7 @@ npm run videoad # 播放页侧栏推广卡：活动页广告 / 广告横幅 / �
 npm run exempt  # 当前 UP 豁免：同 UP 的卡不被藏 / 别家照藏 / 关开关后回到旧行为（18 项，需要联网）
 npm run sync    # WebDAV 同步：合并/删除传播/墓碑回收 + 真服务器双机演练 + 真浏览器自动同步（45 项）
 npm run s3      # S3 同步 + 加密导出 + syncPrefs + 新版 Nord Frost 管理页综合验证
+npm run update  # 自动检测更新：版本比较 + Mock GitHub HTTP + 管理页与 Popup 验证
 npm run webdav  # 同上，但强制要求真网络部分（缺 BRF_WEBDAV_* 环境变量直接失败）
 ```
 
@@ -48,12 +49,14 @@ src/lib/                   纯逻辑，无 DOM、无 chrome API 依赖（default
   sync.js                  WebDAV/S3 同步纯逻辑：设置 ↔ 载荷 ↔ 多机合并（带时间戳、墓碑、可选偏好）
   s3.js                    纯 S3 协议工具：AWS SigV4 签名、Path/Virtual-Hosted URL、XML 解析
   crypto.js                备份加解密：PBKDF2-SHA256 + AES-256-GCM，含账号时强制加密
+  update.js                自动检测更新纯逻辑：语义化版本比较、Release 解析、冷却判定
 src/content/
   inject.js                MAIN world。读 window.__INITIAL_STATE__.related（主）+ hook fetch/XHR（备）
   content.js               扫 DOM、按 bvid 关联、判定、摘卡片、悬浮快捷按钮
   content.css              快捷按钮与占位样式
 src/background/sw.js       消息路由、远程抓取（标签/UP频率）、限速队列、缓存、风控退避
 src/background/dav-sync.js 多端云同步与快照引擎：WebDAV / S3 适配、合并、回写、快照列表/恢复/删除
+src/background/update-checker.js 后台更新检查（GitHub Releases + ETag + 24h alarm）与扩展图标角标
 src/options/               Nord Frost UI 管理页（左栏 3 组 6 项：过滤策略/黑白名单/生效页面/云同步与备份/行为与高级/命中日志）
 src/popup/                 当前页统计、总开关、本页命中记录
 tools/
@@ -71,6 +74,7 @@ tools/
   test-exempt-up.mjs       当前 UP 豁免：全 UP 拉黑后同 UP 的卡仍可见 + 关开关后失效（18 项）
   test-sync.mjs            WebDAV 同步：纯逻辑 + 真服务器双机演练 + 真浏览器自动同步（45 项）
   test-s3.mjs              S3 SigV4 / 加密导出 / syncPrefs / 本地 Mock S3 全链路 / 新版管理页验证
+  test-update.mjs          自动检测更新：纯逻辑 / Mock GitHub HTTP 全链路 / 管理页与 Popup 验证
   chrome.mjs               解析本机 Chrome/Edge/Chromium 路径（BRF_CHROME 环境变量优先，三平台探测）
   pack.mjs                 打发布 zip（out/bili-recommend-filter-<版本>.zip），自实现 ZIP 写入，零依赖
   cdp.mjs                  极简 CDP 客户端（无依赖）

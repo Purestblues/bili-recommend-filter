@@ -5,6 +5,7 @@ export const STORAGE_KEY = "brf_settings";
 export const STATS_KEY = "brf_stats";
 export const LOG_KEY = "brf_log";
 export const CACHE_KEY = "brf_cache";
+export const UPDATE_KEY = "brf_update";
 
 export const DEFAULT_SETTINGS = {
   version: 1,
@@ -45,6 +46,8 @@ export const DEFAULT_SETTINGS = {
   theme: "auto",
   // 命中日志保留条数
   logLimit: 200,
+  // 自动检测 GitHub 最新正式版本
+  autoCheckUpdate: true,
 
   // ------------------------------------------------------------------
   // 播放页 / 列表页右侧侧边栏
@@ -131,6 +134,7 @@ export function normalizeSettings(raw) {
   s.likeRateMinView = Number(s.likeRateMinView) || 0;
   s.maxRemotePerPage = Number(s.maxRemotePerPage) || 0;
   s.logLimit = Number(s.logLimit) || DEFAULT_SETTINGS.logLimit;
+  s.autoCheckUpdate = raw?.autoCheckUpdate !== false;
   s.theme = ["auto", "light", "dark"].includes(raw?.theme) ? raw.theme : "auto";
   s.video = normalizeVideo(raw?.video);
   s.home = normalizeHome(raw?.home);

@@ -47,7 +47,21 @@ async function askContent(tabId, type) {
   });
 }
 
+async function renderUpdateLink() {
+  const btn = $("openUpdate");
+  if (!btn) return;
+  const info = await send("UPDATE_GET");
+  if (info?.hasUpdate && info?.state?.latestVersion) {
+    btn.textContent = `v${info.state.latestVersion} 可更新`;
+    btn.hidden = false;
+  } else {
+    btn.textContent = "";
+    btn.hidden = true;
+  }
+}
+
 async function render() {
+  renderUpdateLink();
   const settings = await readSettings();
   $("enabled").checked = settings.enabled !== false;
   const activeRules = settings.rules.filter((r) => r.enabled !== false).length;
@@ -157,6 +171,11 @@ $("enabled").addEventListener("change", async (e) => {
 
 $("openOptions").addEventListener("click", () => {
   chrome.runtime.openOptionsPage();
+});
+
+$("openUpdate")?.addEventListener("click", () => {
+  const url = chrome.runtime.getURL("src/options/options.html#advanced-update");
+  chrome.tabs.create({ url });
 });
 
 $("rescan").addEventListener("click", async () => {

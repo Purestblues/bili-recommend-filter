@@ -153,19 +153,32 @@ const PAGE_META = {
   log: { title: "命中日志", sub: "最近被过滤的视频记录与汇总统计" },
 };
 
+function activateTab(key) {
+  if (!PAGE_META[key]) return;
+  $$(".tab").forEach((b) => b.classList.toggle("is-active", b.dataset.tab === key));
+  $$(".panel").forEach((p) => p.classList.toggle("is-active", p.id === `panel-${key}`));
+  const meta = PAGE_META[key];
+  if (meta) {
+    if ($("#pageTitle")) $("#pageTitle").textContent = meta.title;
+    if ($("#pageSub")) $("#pageSub").textContent = meta.sub;
+  }
+  if (key === "log") renderLog();
+}
+
 function initTabs() {
   for (const btn of $$(".tab")) {
     btn.addEventListener("click", () => {
-      const key = btn.dataset.tab;
-      $$(".tab").forEach((b) => b.classList.toggle("is-active", b === btn));
-      $$(".panel").forEach((p) => p.classList.toggle("is-active", p.id === `panel-${key}`));
-      const meta = PAGE_META[key];
-      if (meta) {
-        if ($("#pageTitle")) $("#pageTitle").textContent = meta.title;
-        if ($("#pageSub")) $("#pageSub").textContent = meta.sub;
-      }
-      if (key === "log") renderLog();
+      activateTab(btn.dataset.tab);
     });
+  }
+  const hash = String(location.hash || "").replace(/^#/, "");
+  if (hash === "advanced-update") {
+    activateTab("advanced");
+    requestAnimationFrame(() => {
+      $("#updateCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  } else if (PAGE_META[hash]) {
+    activateTab(hash);
   }
 }
 
@@ -856,6 +869,7 @@ function renderAdvanced() {
   $("#likeRateMinView").value = settings.likeRateMinView;
   $("#quickButtons").checked = settings.quickButtons !== false;
   $("#logLimit").value = settings.logLimit;
+  if ($("#autoCheckUpdate")) $("#autoCheckUpdate").checked = settings.autoCheckUpdate !== false;
   applyTheme(settings.theme || "auto");
 }
 
@@ -891,6 +905,10 @@ function initAdvanced() {
   });
   $("#logLimit").addEventListener("change", (e) => {
     settings.logLimit = Number(e.target.value) || 200;
+    scheduleSave();
+  });
+  $("#autoCheckUpdate")?.addEventListener("change", (e) => {
+    settings.autoCheckUpdate = e.target.checked;
     scheduleSave();
   });
   initBackup();
@@ -1371,6 +1389,148 @@ async function initSync() {
   });
 }
 
+// ------------------------------------------------------------------ 版本与更新
+let latestUpdateInfo = null;
+
+function formatCheckTime(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return "尚未检查";
+  const d = new Date(n);
+  const pad = (x) => String(x).padStart(2, "0");
+  return `上次检查：${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatPublishDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (x) => String(x).padStart(2, "0");
+  return `发布于 ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function renderUpdateInfo(info) {
+  latestUpdateInfo = info || null;
+  const curEl = $("#updateCurrentVer");
+  const badge = $("#updateStatusBadge");
+  const lastEl = $("#updateLastCheck");
+  const msgEl = $("#updateMsg");
+  const box = $("#updateReleaseBox");
+  const verEl = $("#updateLatestVer");
+  const pubEl = $("#updatePublishedAt");
+  const ignTag = $("#updateIgnoredTag");
+  const notesEl = $("#updateNotes");
+  const dlBtn = $("#btnUpdateDownload");
+  const pageBtn = $("#btnUpdatePage");
+  const ignBtn = $("#btnUpdateIgnore");
+
+  let fallbackVer = "–";
+  try {
+    fallbackVer = chrome.runtime?.getManifest?.()?.version || "–";
+  } catch {
+    /* 忽略 */
+  }
+  const curVer = info?.currentVersion || fallbackVer;
+  if (curEl) curEl.textContent = curVer && curVer !== "–" ? `v${curVer}` : "–";
+
+  const st = info?.state || {};
+  if (lastEl) lastEl.textContent = formatCheckTime(st.lastCheckedAt);
+
+  if (badge) {
+    badge.className = "update-pill";
+    if (info?.hasUpdate) {
+      badge.textContent = `发现新版本 v${st.latestVersion}`;
+      badge.classList.add("is-new");
+    } else if (info?.isNewer && info?.isIgnored) {
+      badge.textContent = `有新版本（已忽略）`;
+      badge.classList.add("is-new");
+    } else if (st.lastError) {
+      badge.textContent = "检查失败";
+      badge.classList.add("is-err");
+    } else if (st.lastCheckedAt) {
+      badge.textContent = "已是最新版本";
+      badge.classList.add("is-ok");
+    } else {
+      badge.textContent = "未检查";
+    }
+  }
+
+  if (msgEl) {
+    if (st.lastError) {
+      msgEl.textContent = st.lastError;
+    } else if (info?.empty) {
+      msgEl.textContent = "仓库当前暂无正式 Release。";
+    } else if (info?.notModified) {
+      msgEl.textContent = "云端无变更（304 命中缓存）。";
+    } else {
+      msgEl.textContent = "";
+    }
+  }
+
+  if (box) {
+    const showBox = !!info?.isNewer && !!st.latestVersion;
+    box.hidden = !showBox;
+    if (showBox) {
+      if (verEl) verEl.textContent = `最新版本 v${st.latestVersion}`;
+      if (pubEl) pubEl.textContent = formatPublishDate(st.publishedAt);
+      if (ignTag) ignTag.hidden = !info.isIgnored;
+      if (notesEl) notesEl.textContent = st.releaseNotes || "（此版本未填写更新说明）";
+      if (dlBtn) dlBtn.href = st.downloadUrl || st.htmlUrl || "https://github.com/Purestblues/bilibili-filter/releases";
+      if (pageBtn) pageBtn.href = st.htmlUrl || "https://github.com/Purestblues/bilibili-filter/releases";
+      if (ignBtn) ignBtn.textContent = info.isIgnored ? "恢复提醒" : "忽略此版本";
+    }
+  }
+}
+
+async function refreshUpdateInfo() {
+  const info = await ask("UPDATE_GET");
+  if (info) renderUpdateInfo(info);
+}
+
+async function initUpdate() {
+  await refreshUpdateInfo();
+
+  try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local" || !changes["brf_update"]) return;
+      refreshUpdateInfo();
+    });
+  } catch {
+    /* 忽略 */
+  }
+
+  $("#btnCheckUpdate")?.addEventListener("click", async () => {
+    const btn = $("#btnCheckUpdate");
+    const msgEl = $("#updateMsg");
+    if (btn) btn.disabled = true;
+    if (msgEl) msgEl.textContent = "正在检查 GitHub 最新版本…";
+    try {
+      const res = await ask("UPDATE_CHECK");
+      if (res) {
+        renderUpdateInfo(res);
+      } else if (msgEl) {
+        msgEl.textContent = "无法联系后台服务，请刷新设置页后重试。";
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("#btnUpdateIgnore")?.addEventListener("click", async () => {
+    const btn = $("#btnUpdateIgnore");
+    const ver = latestUpdateInfo?.state?.latestVersion || "";
+    if (!ver) return;
+    if (btn) btn.disabled = true;
+    try {
+      const res = latestUpdateInfo?.isIgnored
+        ? await ask("UPDATE_UNIGNORE")
+        : await ask("UPDATE_IGNORE", { version: ver });
+      if (res) renderUpdateInfo(res);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+
 async function init() {
   settings = await readSettings();
   applyTheme(settings.theme || "auto");
@@ -1385,6 +1545,7 @@ async function init() {
   initSearch();
   initLog();
   await initSync();
+  await initUpdate();
   initExternalSync();
   initSaveButton();
   renderPresets();

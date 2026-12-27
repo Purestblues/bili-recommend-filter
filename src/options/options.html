@@ -522,6 +522,47 @@
               </div>
             </div>
           </div>
+
+          <div class="card" id="updateCard">
+            <div class="panel-head">
+              <div>
+                <h3>版本与更新</h3>
+                <p class="hint">自动检查 GitHub 最新正式版本，发现新版时在扩展图标显示 NEW 角标。</p>
+              </div>
+              <div class="row">
+                <button class="btn btn-primary" id="btnCheckUpdate">立即检查更新</button>
+              </div>
+            </div>
+
+            <div class="field-stack">
+              <div class="update-meta">
+                <span class="hint">当前版本：<strong id="updateCurrentVer" class="mono">–</strong></span>
+                <span id="updateStatusBadge" class="update-pill">未检查</span>
+                <span id="updateLastCheck" class="hint mono">尚未检查</span>
+              </div>
+
+              <label class="check">
+                <input type="checkbox" id="autoCheckUpdate" />
+                <span>自动检测更新（浏览器启动时与每 24 小时检查一次）</span>
+              </label>
+
+              <div id="updateMsg" class="hint"></div>
+
+              <div class="update-release" id="updateReleaseBox" hidden>
+                <div class="update-release-head">
+                  <strong id="updateLatestVer" class="mono"></strong>
+                  <span id="updatePublishedAt" class="hint mono"></span>
+                  <span id="updateIgnoredTag" class="tag-ignored" hidden>已忽略此版本</span>
+                </div>
+                <pre class="update-notes" id="updateNotes"></pre>
+                <div class="row">
+                  <a class="btn btn-primary" id="btnUpdateDownload" target="_blank" rel="noreferrer noopener">下载 ZIP 安装包</a>
+                  <a class="btn" id="btnUpdatePage" target="_blank" rel="noreferrer noopener">查看发布页</a>
+                  <button type="button" class="btn" id="btnUpdateIgnore">忽略此版本</button>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- 6. 命中日志 -->

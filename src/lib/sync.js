@@ -46,6 +46,7 @@ export const PREF_PATHS = [
   { key: "search.enabled", path: ["search", "enabled"] },
   { key: "search.hidePromo", path: ["search", "hidePromo"] },
   { key: "search.remote", path: ["search", "remote"] },
+  { key: "autoCheckUpdate", path: ["autoCheckUpdate"] },
 ];
 
 function getAtPath(obj, path) {
